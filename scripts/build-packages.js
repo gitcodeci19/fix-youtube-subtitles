@@ -4,7 +4,6 @@
 /**
  * Zero-dependency release packager for Chrome Web Store and Firefox Add-ons (AMO).
  * Produces clean unpacked folders (`dist/chrome`, `dist/firefox`) and POSIX-slash
- * ZIP archives (`dist/Fix-YouTube-Subtitles-v<ver>-chrome.zip` and `-firefox.zip`)
  * so Windows builds pass AMO's Linux validator without backslash path errors.
  */
 
@@ -15,7 +14,7 @@ const zlib = require('zlib');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
-const RUNTIME_FILES = [
+const CORE_RUNTIME_FILES = [
     'LICENSE',
     'icons/icon16.png',
     'icons/icon48.png',
@@ -23,6 +22,7 @@ const RUNTIME_FILES = [
     'popup/popup.html',
     'popup/popup.css',
     'popup/popup.js',
+    'src/opencode-go.js',
     'src/browser-compat.js',
     'src/diagnostics.js',
     'src/languages.js',
@@ -35,12 +35,47 @@ const RUNTIME_FILES = [
     'src/overlay.css'
 ];
 
+const LOCAL_TTS_RUNTIME_FILES = [
+    'src/model-downloader.js',
+    'src/speaker-worker.js',
+    'tts-offscreen.html',
+    'src/ort.webgpu.min.js',
+    'src/tr-tts-lexicon.js',
+    'src/tr-tts-phonetics.js',
+    'src/mdx-vocal-remover.js'
+];
+
+const LOCAL_TTS_WEIGHT_FILES = [
+    'tts/ort-wasm-simd-threaded.asyncify.mjs',
+    'tts/ort-wasm-simd-threaded.asyncify.wasm',
+    'tts/speaker/wespeaker_resnet34_lm_int8.onnx',
+    'tts/speaker/pyannote_seg_fp32.onnx',
+    'tts/speaker/gender_ecapa_q8.onnx',
+    'tts/supertonic3/tts.json',
+    'tts/supertonic3/unicode_indexer.json',
+    'tts/supertonic3/M1.json',
+    'tts/supertonic3/M2.json',
+    'tts/supertonic3/M3.json',
+    'tts/supertonic3/M4.json',
+    'tts/supertonic3/M5.json',
+    'tts/supertonic3/F1.json',
+    'tts/supertonic3/F2.json',
+    'tts/supertonic3/F3.json',
+    'tts/supertonic3/F4.json',
+    'tts/supertonic3/F5.json',
+    'tts/supertonic3/duration_predictor.onnx',
+    'tts/supertonic3/text_encoder.onnx',
+    'tts/supertonic3/vector_estimator.onnx',
+    'tts/supertonic3/vocoder.onnx'
+];
+
+const RUNTIME_FILES = [...CORE_RUNTIME_FILES, ...LOCAL_TTS_RUNTIME_FILES];
+const LOCAL_TTS_FILES = [...LOCAL_TTS_RUNTIME_FILES, ...LOCAL_TTS_WEIGHT_FILES];
 const AI_DUBBING_FILES = [
     'src/mse-audio-tap.js',
     'src/ai-speaker-hints.js',
     'src/speaker-detector.js',
     'src/supertonic-frontend.js',
-    'src/live-translate.js',
     'src/tts-offscreen.js',
     'assets/voice-previews/Charon.ogg',
     'assets/voice-previews/Fenrir.ogg',
@@ -72,36 +107,7 @@ const AI_DUBBING_FILES = [
     'assets/voice-previews/Vindemiatrix.ogg'
 ];
 
-const LOCAL_TTS_FILES = [
-    'src/model-downloader.js',
-    'src/speaker-worker.js',
-    'tts-offscreen.html',
-    'src/ort.webgpu.min.js',
-    'src/tr-tts-lexicon.js',
-    'src/tr-tts-phonetics.js',
-    'src/mdx-vocal-remover.js',
-    'tts/ort-wasm-simd-threaded.asyncify.mjs',
-    'tts/ort-wasm-simd-threaded.asyncify.wasm',
-    'tts/speaker/wespeaker_resnet34_lm_int8.onnx',
-    'tts/speaker/pyannote_seg_fp32.onnx',
-    'tts/speaker/gender_ecapa_q8.onnx',
-    'tts/supertonic3/tts.json',
-    'tts/supertonic3/unicode_indexer.json',
-    'tts/supertonic3/M1.json',
-    'tts/supertonic3/M2.json',
-    'tts/supertonic3/M3.json',
-    'tts/supertonic3/M4.json',
-    'tts/supertonic3/M5.json',
-    'tts/supertonic3/F1.json',
-    'tts/supertonic3/F2.json',
-    'tts/supertonic3/F3.json',
-    'tts/supertonic3/F4.json',
-    'tts/supertonic3/F5.json',
-    'tts/supertonic3/duration_predictor.onnx',
-    'tts/supertonic3/text_encoder.onnx',
-    'tts/supertonic3/vector_estimator.onnx',
-    'tts/supertonic3/vocoder.onnx'
-];
+
 
 // Precomputed IEEE 802.3 CRC-32 lookup table
 const CRC_TABLE = (() => {
@@ -225,38 +231,6 @@ function validateManifestParity(chromeManifest, firefoxManifest) {
     }
 }
 
-function sanitizeAiOnlyChromeManifest(rawManifestBuffer) {
-    const parsed = JSON.parse(rawManifestBuffer.toString('utf8'));
-    if (parsed.content_security_policy && typeof parsed.content_security_policy.extension_pages === 'string') {
-        parsed.content_security_policy.extension_pages = parsed.content_security_policy.extension_pages
-            .replace(/\s*'wasm-unsafe-eval'/g, '')
-            .replace(/\s{2,}/g, ' ')
-            .trim();
-    }
-    return Buffer.from(`${JSON.stringify(parsed, null, 2)}\n`, 'utf8');
-}
-
-function buildAiOnlyOffscreenHtmlBuffer() {
-    return Buffer.from(
-        [
-            '<!DOCTYPE html>',
-            '<html lang="en">',
-            '<head>',
-            '  <meta charset="UTF-8">',
-            '  <title>Fix YouTube Subtitles Voice Engine</title>',
-            '</head>',
-            '<body>',
-            '  <script src="src/supertonic-frontend.js"></script>',
-            '  <script src="src/live-translate.js"></script>',
-            '  <script src="src/tts-offscreen.js"></script>',
-            '</body>',
-            '</html>',
-            ''
-        ].join('\n'),
-        'utf8'
-    );
-}
-
 function buildTarget(targetName, manifestPath, version) {
     const outDir = path.join(DIST_DIR, targetName);
     fs.rmSync(outDir, { recursive: true, force: true });
@@ -264,9 +238,7 @@ function buildTarget(targetName, manifestPath, version) {
 
     const zipEntries = [];
     const rawManifestData = fs.readFileSync(manifestPath);
-    const manifestData = targetName === 'chrome'
-        ? sanitizeAiOnlyChromeManifest(rawManifestData)
-        : rawManifestData;
+    const manifestData = rawManifestData;
     fs.writeFileSync(path.join(outDir, 'manifest.json'), manifestData);
     zipEntries.push({ name: 'manifest.json', data: manifestData });
 
@@ -283,12 +255,6 @@ function buildTarget(targetName, manifestPath, version) {
         const data = fs.readFileSync(srcAbs);
         fs.writeFileSync(destAbs, data);
         zipEntries.push({ name: relPath, data });
-    }
-
-    if (targetName === 'chrome') {
-        const aiOffHtml = buildAiOnlyOffscreenHtmlBuffer();
-        fs.writeFileSync(path.join(outDir, 'tts-offscreen.html'), aiOffHtml);
-        zipEntries.push({ name: 'tts-offscreen.html', data: aiOffHtml });
     }
 
     const FIREFOX_SHORT_EXT_NAMES = {
@@ -330,9 +296,9 @@ function buildTarget(targetName, manifestPath, version) {
     }
 
     const ZIP_SUFFIX_MAP = {
-        chrome: 'Chrome (Subtitle Fix - AI Dubbing)',
-        'chrome-dub': 'Chrome (Subtitle Fix + TTS Dubbing)',
-        firefox: 'Mozilla (Subtitle Fix - AI Dubbing)'
+        chrome: 'Chrome',
+        'chrome-dub': 'Chrome-Dubbing',
+        firefox: 'Firefox'
     };
     const zipSuffix = ZIP_SUFFIX_MAP[targetName] || targetName;
     const zipName = `Fix-YouTube-Subtitles-v${version}-${zipSuffix}.zip`;
@@ -375,6 +341,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+    CORE_RUNTIME_FILES,
+    LOCAL_TTS_RUNTIME_FILES,
+    LOCAL_TTS_WEIGHT_FILES,
     RUNTIME_FILES,
     AI_DUBBING_FILES,
     LOCAL_TTS_FILES,

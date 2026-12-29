@@ -12,8 +12,9 @@ Fixes YouTube's broken auto-translated captions and adds **free multi-speaker AI
   <a href="https://github.com/gitcodeci19/fix-youtube-subtitles/stargazers"><img src="https://img.shields.io/github/stars/gitcodeci19/fix-youtube-subtitles?style=for-the-badge&logo=github&logoColor=white&label=Stars&color=f59e0b" alt="Stars" /></a>
 </p>
 
-- **Free AI Dubbing:** Multi-speaker & gender-aware voices synced to the video using your own free Gemini API key (starts in ~20–30s).
+- **AI Dubbing:** Multi-speaker & gender-aware voices synced to the video using your own OpenCode Go or Google Gemini API key (starts in ~20–30s). Local TTS dubbing is available on Chrome, Edge and Brave; Firefox supports subtitles and AI translation.
 - **Clean Subtitles:** Turns fragmented YouTube captions into full sentences, with dual subtitles, click-to-translate, transcript, and `.srt` export.
+- **Flexible AI Providers:** Use OpenCode Go or Google Gemini with your own key. Configure one provider (Single) or both with ordered fallback (Multiple) in Popup → **AI Translate**. OpenCode Go key: [OpenCode Console](https://opencode.ai/console). Gemini key: [Google AI Studio](https://aistudio.google.com/apikey).
 
 <table>
   <tr>

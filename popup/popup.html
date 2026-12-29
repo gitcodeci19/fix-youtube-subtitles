@@ -349,20 +349,29 @@
 
                     <div class="ai-orig-lock-note" id="popAiOrigLockNote" hidden></div>
 
+                    <div class="ai-provider-section" id="popAiProviderSection" hidden>
+                        <div class="ai-model-head">
+                            <span class="ai-model-label" id="popAiModeLabel">AI Provider</span>
+                        </div>
+                        <div class="ai-model-bar" id="popAiModeBar" role="radiogroup">
+                            <button type="button" class="ai-model-btn active" id="popAiModeSingle" aria-pressed="true">Single</button>
+                            <button type="button" class="ai-model-btn" id="popAiModeMulti" aria-pressed="false">Multiple</button>
+                        </div>
+                        <div class="ai-input-row">
+                            <select id="popAiProviderSelect" class="ai-key-input" aria-label="Provider"></select>
+                        </div>
+                        <div class="ai-model-bar" id="popAiProviderList" hidden></div>
+                        <label class="ai-fallback-row" id="popAiFallbackRow" hidden>
+                            <input type="checkbox" id="popAiFallbackBilling">
+                            <span id="popAiFallbackLabel">Fallback on billing / entitlement errors</span>
+                        </label>
+                    </div>
+
                     <div class="ai-model-section" id="popAiModelSection" hidden>
                         <div class="ai-model-head">
                             <span class="ai-model-label" id="popAiModelLabel">Translation Model</span>
                         </div>
-                        <div class="ai-model-bar" id="popAiModelBar" role="radiogroup">
-                            <button type="button" class="ai-model-btn active" id="popAiModelLite" data-ai-model="gemini-3.5-flash-lite" aria-pressed="true">
-                                <span class="ai-model-name" id="popAiModelLiteName">3.5 Flash-Lite</span>
-                                <span class="ai-model-meta" id="popAiModelLiteMeta">500 RPD/key</span>
-                            </button>
-                            <button type="button" class="ai-model-btn" id="popAiModelHydrogen" data-ai-model="gemini-4-hydrogen" aria-pressed="false">
-                                <span class="ai-model-name" id="popAiModelHydrogenName">Gemini 4 Hydrogen</span>
-                                <span class="ai-model-meta" id="popAiModelHydrogenMeta">5 RPM · 250K TPM · 20 RPD</span>
-                            </button>
-                        </div>
+                        <div class="ai-model-bar" id="popAiModelBar" role="radiogroup"></div>
                         <div class="ai-model-pool" id="popAiModelPoolNote"></div>
                     </div>
 
@@ -373,23 +382,7 @@
                         </span>
                         <span class="ai-onboard-chevron" id="popAiOnboardChevron" aria-hidden="true">›</span>
                     </button>
-
-                    <div class="ai-backup-bar" id="popAiBackupBar" hidden>
-                        <div class="ai-backup-bar-left">
-                            <span class="ai-backup-bar-title" id="popAiBackupBarTitle"></span>
-                            <span class="ai-backup-count-pill" id="popAiBackupBarCount">0/5</span>
-                            <span class="ai-help-wrap" tabindex="0" aria-describedby="popAiBackupTipBar">
-                                <span class="ai-help-icon" aria-hidden="true">?</span>
-                                <span class="ai-help-tooltip" id="popAiBackupTipBar" role="tooltip"></span>
-                            </span>
-                        </div>
-                        <button type="button" class="ai-backup-bar-btn" id="popAiBackupBarBtn">
-                            <span id="popAiBackupBarAction"></span>
-                            <span class="ai-backup-bar-chevron" aria-hidden="true">›</span>
-                        </button>
-                    </div>
-
-                    <div class="ai-usage-strip" id="popAiUsageStrip" hidden>
+<div class="ai-usage-strip" id="popAiUsageStrip" hidden>
                         <span class="ai-usage-wait" id="popAiUsageWait"></span>
                     </div>
 
@@ -403,7 +396,7 @@
                                             <strong id="popAiStep1Title"></strong>
                                             <span class="ai-studio-step-sub" id="popAiStep1Sub"></span>
                                         </span>
-                                        <a class="ai-studio-btn" id="popAiStudioBtn" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer"></a>
+                                        <a class="ai-studio-btn" id="popAiStudioBtn" href="https://opencode.ai/console" target="_blank" rel="noopener noreferrer"></a>
                                     </div>
                                 </div>
                                 <div class="ai-studio-step">
@@ -445,39 +438,11 @@
                                 <span class="ai-feedback" id="popAiFeedback"></span>
                                 <div class="ai-meta-links">
                                     <button type="button" class="ai-clear-btn" id="popAiClearBtn" hidden></button>
-                                    <a class="ai-get-key-link" id="popAiGetKeyLink" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer"></a>
+                                    <a class="ai-get-key-link" id="popAiGetKeyLink" href="https://opencode.ai/console" target="_blank" rel="noopener noreferrer"></a>
                                 </div>
                             </div>
                         </div>
-
-                        <div class="ai-backup-section" id="popAiBackupSection" hidden>
-                            <div class="ai-backup-head">
-                                <div class="ai-backup-head-left">
-                                    <span class="ai-sub-label" id="popAiBackupTitle"></span>
-                                    <span class="ai-backup-count-pill" id="popAiBackupCount">0/5</span>
-                                    <span class="ai-help-wrap" tabindex="0" aria-describedby="popAiBackupTipDrawer">
-                                        <span class="ai-help-icon" aria-hidden="true">?</span>
-                                        <span class="ai-help-tooltip" id="popAiBackupTipDrawer" role="tooltip"></span>
-                                    </span>
-                                </div>
-                            </div>
-                            <div class="ai-backup-list" id="popAiBackupList" hidden></div>
-                            <div class="ai-input-row ai-backup-add-row" id="popAiBackupAddRow">
-                                <div class="ai-input-wrap">
-                                    <input type="password" class="ai-key-input" id="popAiBackupInput" autocomplete="off" spellcheck="false" />
-                                    <button type="button" class="ai-eye-btn" id="popAiBackupEyeBtn" aria-label="Toggle backup key visibility">
-                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                            <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/>
-                                            <circle cx="12" cy="12" r="3"/>
-                                        </svg>
-                                    </button>
-                                </div>
-                                <button type="button" class="ai-save-btn ai-backup-add-btn" id="popAiBackupAddBtn"></button>
-                            </div>
-                            <div class="ai-backup-full-note" id="popAiBackupFullNote" hidden></div>
-                            <div class="ai-feedback ai-backup-feedback" id="popAiBackupFeedback" hidden></div>
-                        </div>
-                    </div>
+</div>
                 </div>
             </div>
 
@@ -507,13 +472,13 @@
                 <button type="button" class="primary-cta" id="popApplyBtn" disabled></button>
                 <div class="util-footer-row">
                     <div class="util-footer-btns">
+                        <button type="button" class="diag-copy-btn" id="popDiagCopyBtn"></button>
                         <button type="button" class="diag-copy-btn" id="popExportLogBtn"></button>
                     </div>
                 </div>
             </footer>
         </main>
     </div>
-
     <script src="../src/browser-compat.js"></script>
     <script src="../src/languages.js"></script>
     <script src="../src/diagnostics.js"></script>

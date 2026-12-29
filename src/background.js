@@ -1,95 +1,297 @@
 (function () {
     'use strict';
 
+    if (typeof importScripts === 'function' && !globalThis.FixYtSubOpenCodeGo) {
+        importScripts('opencode-go.js');
+    }
+    const OpenCodeGo = globalThis.FixYtSubOpenCodeGo || (typeof require === 'function' ? require('./opencode-go.js') : null);
+    if (!OpenCodeGo) throw new Error('FixYtSubOpenCodeGo must load before background.js');
+
+    const DEFAULT_AI_MODEL = OpenCodeGo.DEFAULT_MODEL;
+    const AUDIO_ALIGN_AI_MODEL = OpenCodeGo.AUDIO_ALIGN_MODEL;
     const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
     const AUDIO_ALIGN_GEMINI_MODEL = 'gemini-3.8-flash';
-    const SECONDARY_AUDIO_ALIGN_GEMINI_MODEL = 'gemini-3.5-flash';
-    const HYDROGEN_GEMINI_MODEL = 'gemini-4-hydrogen';
-    const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-    const USAGE_STORAGE_KEY = 'fysGeminiUsage';
-    const MAX_BACKUP_KEYS = 5;
+    const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+    const GEMINI_CURATED_MODELS = [
+        { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite', retentionDays: null, audioInput: true, featured: true },
+        { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', retentionDays: null, audioInput: true, featured: false },
+        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', retentionDays: null, audioInput: true, featured: false },
+        { id: 'gemini-3.5-flash', name: 'Gemini 3.5 Flash', retentionDays: null, audioInput: true, featured: false }
+    ];
+    let geminiModelCache = null;
 
-    // Safe client-side guard defaults matching Gemini 3.5 Flash Lite (15 RPM / 500 RPD)
-    const RPM_SAFE_LIMIT = 14;
-    const RPM_WINDOW_MS = 61000;
-    const RPD_SOFT_LIMIT = 500;
-    const MAX_RETRY_DELAY_MS = 65000;
+    function normalizeGeminiModelId(raw) {
+        const val = String(raw || '').trim();
+        if (!val || /^(?:glm-|gpt-|claude-|deepseek-|kimi-|qwen|minimax|grok-)/i.test(val)) return DEFAULT_GEMINI_MODEL;
+        return val;
+    }
 
-    // Per-model rate-limit profiles (Google AI Studio free-tier limits with safe client margin)
-    const MODEL_QUOTA_PROFILES = {
-        [DEFAULT_GEMINI_MODEL]: {
-            id: DEFAULT_GEMINI_MODEL,
-            rpmLimit: 14,
-            tpmLimit: 0,
-            rpdLimit: 500,
-            balancedRotation: false
+    function normalizeAiModelId(raw, providerId = 'opencode-go') {
+        const s = String(raw || '').trim();
+        if (providerId === 'gemini') return normalizeGeminiModelId(s);
+        if (typeof OpenCodeGo.normalizeModelId === 'function') return OpenCodeGo.normalizeModelId(s);
+        if (!s || /^(?:gemini-|hydrogen$)/i.test(s)) return DEFAULT_AI_MODEL;
+        return s;
+    }
+
+    function normalizeAudioAlignModelId() {
+        return AUDIO_ALIGN_AI_MODEL;
+    }
+
+    function formatApiKeyTail(apiKey, providerId = 'opencode-go') {
+        if (providerId === 'gemini') {
+            const s = String(apiKey || '').trim();
+            if (!s) return '(none)';
+            return `...${s.length <= 8 ? s.slice(-4) : s.slice(-8)}`;
+        }
+        return OpenCodeGo.formatApiKeyTail(apiKey);
+    }
+
+    function geminiRequest(url, options = {}) {
+        const timeoutMs = Math.max(0, Number(options.timeoutMs) || 0);
+        const controller = timeoutMs > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+        let timer = null;
+        const started = Date.now();
+        return (async () => {
+            try {
+                const init = { method: options.method || 'GET', headers: options.headers || {}, body: options.body };
+                const signal = options.signal || (controller ? controller.signal : undefined);
+                if (signal) init.signal = signal;
+                const run = async () => {
+                    const resp = await fetch(url, init);
+                    const text = await resp.text();
+                    return { resp, text };
+                };
+                const fetched = timeoutMs > 0
+                    ? await Promise.race([
+                        run(),
+                        new Promise((_, reject) => {
+                            timer = setTimeout(() => {
+                                if (controller) { try { controller.abort(); } catch (_e) { } }
+                                const err = new Error(`Request timed out after ${timeoutMs}ms`);
+                                err.isRequestTimeout = true;
+                                reject(err);
+                            }, timeoutMs);
+                        })
+                    ])
+                    : await run();
+                let data = null;
+                if (fetched.resp.ok) {
+                    try { data = JSON.parse(fetched.text); } catch (_e) { }
+                }
+                return {
+                    ok: Boolean(fetched.resp.ok),
+                    status: fetched.resp.status,
+                    text: fetched.text,
+                    data,
+                    elapsedMs: Date.now() - started,
+                    retryAfter: fetched.resp.headers && typeof fetched.resp.headers.get === 'function' ? fetched.resp.headers.get('retry-after') : null
+                };
+            } catch (err) {
+                const elapsedMs = Date.now() - started;
+                const isTimeout = Boolean((err && (err.isRequestTimeout || err.name === 'AbortError')) || (controller && controller.signal && controller.signal.aborted));
+                return { ok: false, networkError: true, code: isTimeout ? 'timeout' : 'network', status: 0, elapsedMs, message: isTimeout ? `Request timed out after ${timeoutMs || elapsedMs}ms` : ((err && err.message) || 'Network error') };
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+        })();
+    }
+
+    function extractGeminiError(bodyText) {
+        try {
+            const parsed = JSON.parse(bodyText || '{}');
+            const err = parsed && parsed.error;
+            if (err && typeof err === 'object' && err.message) return String(err.message).slice(0, 240);
+            if (typeof err === 'string') return err.slice(0, 240);
+        } catch (_e) { }
+        return String(bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    }
+
+    function formatGeminiError(status, body, retryAfterHeader) {
+        const rawBody = typeof body === 'string' ? body : JSON.stringify(body || {});
+        const message = extractGeminiError(rawBody) || `HTTP ${status}`;
+        const lower = message.toLowerCase();
+        if (status === 400 && /api key not valid|invalid api key|api_key/i.test(lower)) return { ok: false, code: 'invalid_key', status, message };
+        if (status === 401 || status === 403) return { ok: false, code: 'invalid_key', status, message: message || 'Invalid API key' };
+        if (status === 429) {
+            const waitMs = OpenCodeGo.parseRetryAfterMs(retryAfterHeader, rawBody) || 15000;
+            return { ok: false, code: 'rate_limit', status, retryAfterMs: waitMs, message };
+        }
+        if (status === 404 || status === 410) return { ok: false, code: 'model_error', status, message };
+        if (status >= 500) return { ok: false, code: 'server_error', status, message: message || `Server error (${status})` };
+        return { ok: false, code: 'api_error', status, message };
+    }
+
+    function extractGeminiText(data) {
+        const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+        if (!Array.isArray(parts)) return '';
+        const nonThought = parts.filter((p) => p && !p.thought && typeof p.text === 'string');
+        const chosen = nonThought.length > 0 ? nonThought : parts;
+        return chosen.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
+    }
+
+    function extractGeminiUsage(data) {
+        const meta = data && data.usageMetadata ? data.usageMetadata : null;
+        if (!meta) return { promptTokens: 0, completionTokens: 0, totalTokens: 0, allowance: null, listCost: null, billingSource: '', cost: null };
+        return { promptTokens: Number(meta.promptTokenCount) || 0, completionTokens: Number(meta.candidatesTokenCount) || 0, totalTokens: Number(meta.totalTokenCount) || 0, allowance: null, listCost: null, billingSource: '', cost: null };
+    }
+
+    function geminiMessagesToPayload(messages, options) {
+        const systemParts = [];
+        const contents = [];
+        for (const msg of Array.isArray(messages) ? messages : []) {
+            if (!msg) continue;
+            const text = typeof msg.content === 'string'
+                ? msg.content
+                : (Array.isArray(msg.content) ? msg.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('\n') : '');
+            if (!text) continue;
+            if (msg.role === 'system') systemParts.push({ text });
+            else contents.push({ role: msg.role === 'assistant' ? 'model' : 'user', parts: [{ text }] });
+        }
+        const generationConfig = {};
+        if (Number.isFinite(Number(options.temperature))) generationConfig.temperature = Number(options.temperature);
+        if (Number.isFinite(Number(options.maxTokens)) && Number(options.maxTokens) > 0) generationConfig.maxOutputTokens = Math.round(Number(options.maxTokens));
+        if (options.json) generationConfig.responseMimeType = 'application/json';
+        const payload = { contents, generationConfig };
+        if (systemParts.length > 0) payload.systemInstruction = { parts: systemParts };
+        return payload;
+    }
+
+    async function geminiChat(options = {}) {
+        const apiKey = String(options.apiKey || '').trim();
+        if (!apiKey) return { ok: false, code: 'invalid_key', status: 0, message: 'API key is missing', usedKeyTail: formatApiKeyTail(apiKey, 'gemini'), attemptedKeys: [] };
+        const model = normalizeGeminiModelId(options.model);
+        const payload = options.payload || geminiMessagesToPayload(options.messages, options);
+        const res = await geminiRequest(`${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify(payload),
+            timeoutMs: options.timeoutMs,
+            signal: options.signal
+        });
+        const keyTail = formatApiKeyTail(apiKey, 'gemini');
+        if (res.networkError) return { ok: false, code: res.code, status: 0, elapsedMs: res.elapsedMs, message: res.message, waitMs: 0, usedKeyTail: keyTail, attemptedKeys: [{ model, keyTail, keyIndex: 0, totalKeys: 1, ok: false, status: 0, code: res.code, detail: res.message, elapsedMs: res.elapsedMs, totalTokens: 0 }] };
+        if (!res.ok) {
+            const err = formatGeminiError(res.status, res.text, res.retryAfter);
+            return { ...err, elapsedMs: res.elapsedMs, waitMs: err.retryAfterMs || 0, rootCode: err.code, rootStatus: res.status, rootMessage: err.message, usedKeyTail: keyTail, attemptedKeys: [{ model, keyTail, keyIndex: 0, totalKeys: 1, ok: false, status: res.status, code: err.code, detail: err.message, elapsedMs: res.elapsedMs, totalTokens: 0 }] };
+        }
+        if (!res.data) return { ok: false, code: 'parse_error', status: res.status, elapsedMs: res.elapsedMs, message: 'Invalid JSON response', usedKeyTail: keyTail, attemptedKeys: [] };
+        const usage = extractGeminiUsage(res.data);
+        return { ok: true, status: res.status, elapsedMs: res.elapsedMs, data: res.data, text: extractGeminiText(res.data), usage: usage.totalTokens, usageDetail: usage, usedKeyTail: keyTail, attemptedKeys: [{ model, keyTail, keyIndex: 0, totalKeys: 1, ok: true, status: res.status, code: 'ok', detail: '', elapsedMs: res.elapsedMs, totalTokens: usage.totalTokens }] };
+    }
+
+    async function geminiGenerateContent(options = {}) {
+        const apiKey = String(options.apiKey || '').trim();
+        if (!apiKey) return { ok: false, code: 'invalid_key', status: 0, message: 'API key is missing', usedKeyTail: formatApiKeyTail(apiKey, 'gemini'), attemptedKeys: [] };
+        const model = normalizeGeminiModelId(options.model || AUDIO_ALIGN_GEMINI_MODEL);
+        const res = await geminiRequest(`${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify(options.payload || {}),
+            timeoutMs: options.timeoutMs,
+            signal: options.signal
+        });
+        const keyTail = formatApiKeyTail(apiKey, 'gemini');
+        if (res.networkError) return { ok: false, code: res.code, status: 0, elapsedMs: res.elapsedMs, message: res.message, usedKeyTail: keyTail, attemptedKeys: [] };
+        if (!res.ok) {
+            const err = formatGeminiError(res.status, res.text, res.retryAfter);
+            return { ...err, elapsedMs: res.elapsedMs, waitMs: err.retryAfterMs || 0, rootCode: err.code, rootStatus: res.status, rootMessage: err.message, usedKeyTail: keyTail, attemptedKeys: [{ model, keyTail, keyIndex: 0, totalKeys: 1, ok: false, status: res.status, code: err.code, detail: err.message, elapsedMs: res.elapsedMs, totalTokens: 0 }] };
+        }
+        if (!res.data) return { ok: false, code: 'parse_error', status: res.status, elapsedMs: res.elapsedMs, message: 'Invalid JSON response', usedKeyTail: keyTail, attemptedKeys: [] };
+        const usage = extractGeminiUsage(res.data);
+        return { ok: true, status: res.status, elapsedMs: res.elapsedMs, data: res.data, text: extractGeminiText(res.data), usage: usage.totalTokens, usageDetail: usage, usedKeyTail: keyTail, attemptedKeys: [{ model, keyTail, keyIndex: 0, totalKeys: 1, ok: true, status: res.status, code: 'ok', detail: '', elapsedMs: res.elapsedMs, totalTokens: usage.totalTokens }] };
+    }
+
+    function geminiToModelEntry(raw) {
+        const name = String((raw && (raw.name || raw.id)) || '').replace(/^models\//, '');
+        if (!name) return null;
+        return {
+            id: name,
+            name: String((raw && raw.displayName) || name.replace(/^gemini-/, 'Gemini ').replace(/-/g, ' ')),
+            description: String((raw && raw.description) || ''),
+            retentionDays: null,
+            monthlyLimitUsd: null,
+            audioInput: true,
+            structuredOutput: true,
+            zdr: false,
+            training: false,
+            limitedRegions: false,
+            featured: /flash-lite|hydrogen/i.test(name)
+        };
+    }
+
+    async function geminiListModels(options = {}) {
+        if (geminiModelCache && !options.force) return geminiModelCache;
+        const apiKey = String(options.apiKey || '').trim();
+        const res = await geminiRequest(`${GEMINI_API_BASE}?pageSize=100`, { headers: { 'x-goog-api-key': apiKey }, timeoutMs: options.timeoutMs || 15000 });
+        if (res.ok && res.data && Array.isArray(res.data.models)) {
+            const list = res.data.models
+                .filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes('generateContent'))
+                .map(geminiToModelEntry)
+                .filter(Boolean);
+            if (list.length > 0) {
+                geminiModelCache = list;
+                return list;
+            }
+        }
+        return GEMINI_CURATED_MODELS.map((m) => ({ ...m }));
+    }
+
+    async function geminiValidateKey(apiKey) {
+        const key = String(apiKey || '').trim();
+        if (!key) return { ok: false, code: 'invalid_key', status: 401, message: 'API key is empty' };
+        const res = await geminiRequest(`${GEMINI_API_BASE}?pageSize=1`, { headers: { 'x-goog-api-key': key }, timeoutMs: 12000 });
+        if (!res.ok) {
+            if (res.networkError) return { ok: false, code: res.code, status: 0, message: res.message };
+            return { ...formatGeminiError(res.status, res.text, res.retryAfter), elapsedMs: res.elapsedMs };
+        }
+        return { ok: true, latencyMs: res.elapsedMs, usage: null, usedKeyTail: formatApiKeyTail(key, 'gemini') };
+    }
+
+    async function geminiGetUsage(apiKey) {
+        if (!String(apiKey || '').trim()) return { ok: false, code: 'invalid_key', status: 401, message: 'API key is empty' };
+        return { ok: true, usage: null };
+    }
+
+    const AI_PROVIDER_IDS = ['opencode-go', 'gemini'];
+    const AI_PROVIDERS = {
+        'opencode-go': {
+            id: 'opencode-go',
+            label: 'OpenCode Go',
+            defaultModel: OpenCodeGo.DEFAULT_MODEL,
+            fallbackModel: OpenCodeGo.FALLBACK_MODEL,
+            audioAlignModel: OpenCodeGo.AUDIO_ALIGN_MODEL,
+            curatedModels: OpenCodeGo.CURATED_MODELS,
+            capabilities: { chat: true, json: true, audio: true, usage: true, models: true },
+            normalizeModelId: (raw) => normalizeAiModelId(raw, 'opencode-go'),
+            formatApiKeyTail: (key) => OpenCodeGo.formatApiKeyTail(key),
+            chat: (opts) => OpenCodeGo.chat(opts),
+            generateContent: (opts) => OpenCodeGo.generateContent(opts),
+            listModels: (opts) => OpenCodeGo.listModels(opts),
+            getUsage: (key) => OpenCodeGo.getUsage(key),
+            validateKey: (key) => OpenCodeGo.validateKey(key)
         },
-        [AUDIO_ALIGN_GEMINI_MODEL]: {
-            id: AUDIO_ALIGN_GEMINI_MODEL,
-            rpmLimit: 10,
-            tpmLimit: 240000,
-            rpdLimit: 250,
-            balancedRotation: true
-        },
-        [SECONDARY_AUDIO_ALIGN_GEMINI_MODEL]: {
-            id: SECONDARY_AUDIO_ALIGN_GEMINI_MODEL,
-            rpmLimit: 10,
-            tpmLimit: 240000,
-            rpdLimit: 250,
-            balancedRotation: true
-        },
-        [HYDROGEN_GEMINI_MODEL]: {
-            id: HYDROGEN_GEMINI_MODEL,
-            rpmLimit: 5,
-            tpmLimit: 240000, // 250K TPM ceiling with 10K headroom
-            rpdLimit: 20,
-            balancedRotation: true
+        gemini: {
+            id: 'gemini',
+            label: 'Google Gemini',
+            defaultModel: DEFAULT_GEMINI_MODEL,
+            fallbackModel: AUDIO_ALIGN_GEMINI_MODEL,
+            audioAlignModel: AUDIO_ALIGN_GEMINI_MODEL,
+            curatedModels: GEMINI_CURATED_MODELS,
+            capabilities: { chat: true, json: true, audio: true, usage: false, models: true },
+            normalizeModelId: (raw) => normalizeGeminiModelId(raw),
+            formatApiKeyTail: (key) => formatApiKeyTail(key, 'gemini'),
+            chat: (opts) => geminiChat(opts),
+            generateContent: (opts) => geminiGenerateContent(opts),
+            listModels: (opts) => geminiListModels(opts),
+            getUsage: (key) => geminiGetUsage(key),
+            validateKey: (key) => geminiValidateKey(key)
         }
     };
 
-    function normalizeGeminiModelId(raw) {
-        const s = String(raw || '').trim().toLowerCase();
-        if (s === HYDROGEN_GEMINI_MODEL || s === 'hydrogen' || s === 'gemini-4') {
-            return HYDROGEN_GEMINI_MODEL;
-        }
-        return DEFAULT_GEMINI_MODEL;
+    function getAiProvider(id) {
+        return AI_PROVIDERS[String(id || '')] || null;
     }
-
-    function normalizeAudioAlignModelId(raw) {
-        const s = String(raw || '').trim().toLowerCase();
-        if (s === HYDROGEN_GEMINI_MODEL || s === 'hydrogen' || s === 'gemini-4') {
-            return HYDROGEN_GEMINI_MODEL;
-        }
-        if (s === DEFAULT_GEMINI_MODEL) {
-            return DEFAULT_GEMINI_MODEL;
-        }
-        if (s === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL) {
-            return SECONDARY_AUDIO_ALIGN_GEMINI_MODEL;
-        }
-        return AUDIO_ALIGN_GEMINI_MODEL;
-    }
-
-    function getModelQuotaProfile(model) {
-        const raw = String(model || '').trim().toLowerCase();
-        if (raw === AUDIO_ALIGN_GEMINI_MODEL || raw === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL) {
-            return MODEL_QUOTA_PROFILES[raw];
-        }
-        const id = normalizeGeminiModelId(model);
-        return MODEL_QUOTA_PROFILES[id] || MODEL_QUOTA_PROFILES[DEFAULT_GEMINI_MODEL];
-    }
-
-    /**
-     * Formats only the last 8 characters of an API key for non-sensitive request logs.
-     */
-    function formatApiKeyTail(apiKey) {
-        const s = String(apiKey || '').trim();
-        if (!s || s === '__default__') return '(yok)';
-        return `...${s.length <= 8 ? s : s.slice(-8)}`;
-    }
-
-    let usageLoaded = false;
-    let usageStore = { version: 2, byKey: {} };
-    let slotMutex = Promise.resolve();
 
     const hasBrowserApi = typeof globalThis.browser !== 'undefined' && Boolean(globalThis.browser && globalThis.browser.runtime);
     const rawExtApi = hasBrowserApi
@@ -171,469 +373,156 @@
         });
     }
 
-    /**
-     * Computes Google AI Studio quota day key (UTC-8 fixed offset as shown in AI Studio usage charts).
-     */
-    function getQuotaDayKey(nowMs = Date.now()) {
-        const shifted = new Date(nowMs - 8 * 3600 * 1000);
-        const y = shifted.getUTCFullYear();
-        const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-        const d = String(shifted.getUTCDate()).padStart(2, '0');
-        return `${y}-${m}-${d}`;
-    }
+    const AI_SETTINGS_DEFAULTS = {
+        aiProviderMode: null,
+        aiActiveProvider: null,
+        aiProviderOrder: null,
+        aiFallbackOnBilling: null,
+        opencodeGoApiKey: '',
+        opencodeGoModel: '',
+        opencodeGoEnabled: true,
+        geminiApiKey: '',
+        geminiModel: '',
+        geminiBackupKeys: [],
+        geminiEnabled: true
+    };
 
-    /**
-     * Produces a deterministic non-reversible fingerprint so usage buckets are tracked
-     * independently per key without duplicating raw API secrets inside usage storage.
-     */
-    function getKeyFingerprint(apiKey) {
-        const s = String(apiKey || '').trim();
-        if (!s || s === '__default__') return '__default__';
-        let h1 = 0x811c9dc5;
-        let h2 = 0x01000193;
-        for (let i = 0; i < s.length; i++) {
-            const c = s.charCodeAt(i);
-            h1 ^= c;
-            h1 = Math.imul(h1, 0x01000193) >>> 0;
-            h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
-        }
-        return `k_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}_${s.length}`;
-    }
-
-    /**
-     * Deduplicates and caps the ordered key pool: [primaryKey, ...upTo5BackupKeys].
-     */
-    function normalizeKeyPool(primaryKey, backupKeys) {
-        const out = [];
-        const seen = new Set();
-        const pushUnique = (val) => {
-            const k = String(val || '').trim();
-            if (!k || seen.has(k)) return;
-            seen.add(k);
-            out.push(k);
-        };
-        if (Array.isArray(primaryKey)) {
-            for (const item of primaryKey) {
-                if (out.length >= 1 + MAX_BACKUP_KEYS) break;
-                pushUnique(item);
-            }
-            return out;
-        }
-        pushUnique(primaryKey);
-        if (Array.isArray(backupKeys)) {
-            for (const item of backupKeys) {
-                if (out.length >= 1 + MAX_BACKUP_KEYS) break;
-                pushUnique(item);
-            }
-        }
-        return out;
-    }
-
-    function getBucketKey(apiKey, model = DEFAULT_GEMINI_MODEL) {
-        const fp = getKeyFingerprint(apiKey);
-        const normModel = getModelQuotaProfile(model).id;
-        // Keep legacy key fingerprint unmodified for default model backward-compatibility
-        return normModel === DEFAULT_GEMINI_MODEL ? fp : `${fp}__${normModel}`;
-    }
-
-    function getRpdLimitFromBucketKey(bucketKey) {
-        if (typeof bucketKey !== 'string') return RPD_SOFT_LIMIT;
-        for (const mdl of [HYDROGEN_GEMINI_MODEL, AUDIO_ALIGN_GEMINI_MODEL, SECONDARY_AUDIO_ALIGN_GEMINI_MODEL]) {
-            if (bucketKey.endsWith(`__${mdl}`)) {
-                return MODEL_QUOTA_PROFILES[mdl].rpdLimit;
-            }
-        }
-        return RPD_SOFT_LIMIT;
-    }
-
-    function normalizeBucket(raw, nowMs = Date.now(), rpdLimit = RPD_SOFT_LIMIT) {
-        const today = getQuotaDayKey(nowMs);
+    function normalizeAiSettings(raw) {
         const src = raw && typeof raw === 'object' ? raw : {};
-        const cutoff = nowMs - RPM_WINDOW_MS;
-        const recent = Array.isArray(src.recentTimestamps)
-            ? src.recentTimestamps.filter(ts => typeof ts === 'number' && ts > cutoff && ts <= nowMs + 5000).sort((a, b) => a - b)
-            : [];
-        const recentTokens = Array.isArray(src.recentTokens)
-            ? src.recentTokens
-                .filter(entry => entry && typeof entry.ts === 'number' && entry.ts > cutoff && entry.ts <= nowMs + 5000 && typeof entry.tokens === 'number' && entry.tokens > 0)
-                .sort((a, b) => a.ts - b.ts)
-            : [];
-        const sameDay = src.dayKey === today;
-        const dayCount = sameDay && typeof src.dayCount === 'number' && src.dayCount >= 0 ? src.dayCount : 0;
-        const dailyExhausted = sameDay ? Boolean(src.dailyExhausted || dayCount >= rpdLimit) : false;
-        const cooldownUntil = typeof src.cooldownUntil === 'number' && src.cooldownUntil > nowMs ? src.cooldownUntil : 0;
-        return { recentTimestamps: recent, recentTokens, dayKey: today, dayCount, dailyExhausted, cooldownUntil };
+        const nested = src.aiProviders && typeof src.aiProviders === 'object' ? src.aiProviders : {};
+        const goNested = nested['opencode-go'] && typeof nested['opencode-go'] === 'object' ? nested['opencode-go'] : {};
+        const gemNested = nested.gemini && typeof nested.gemini === 'object' ? nested.gemini : {};
+        const goKey = String(src.opencodeGoApiKey || goNested.apiKey || '').trim();
+        const gemKey = String(src.geminiApiKey || gemNested.apiKey || '').trim();
+        const goModelRaw = String(src.opencodeGoModel || goNested.model || '').trim();
+        const gemModelRaw = String(src.geminiModel || gemNested.model || '').trim();
+        const goEnabled = src.opencodeGoEnabled !== undefined ? Boolean(src.opencodeGoEnabled) : (goNested.enabled !== false);
+        const gemEnabled = src.geminiEnabled !== undefined ? Boolean(src.geminiEnabled) : (gemNested.enabled !== false);
+        let active = String(src.aiActiveProvider || '').trim();
+        if (!getAiProvider(active)) {
+            if (gemKey && !goKey) active = 'gemini';
+            else if (goKey) active = 'opencode-go';
+            else if (gemKey) active = 'gemini';
+            else active = 'opencode-go';
+        }
+        const rawOrder = Array.isArray(src.aiProviderOrder) ? src.aiProviderOrder : [];
+        const order = [];
+        for (const id of rawOrder) {
+            if (getAiProvider(id) && !order.includes(id)) order.push(id);
+        }
+        for (const id of AI_PROVIDER_IDS) {
+            if (!order.includes(id)) order.push(id);
+        }
+        return {
+            aiProviderMode: src.aiProviderMode === 'multiple' ? 'multiple' : 'single',
+            aiActiveProvider: active,
+            aiProviderOrder: order,
+            aiFallbackOnBilling: Boolean(src.aiFallbackOnBilling),
+            opencodeGoApiKey: goKey,
+            opencodeGoModel: normalizeAiModelId(goModelRaw || DEFAULT_AI_MODEL, 'opencode-go'),
+            opencodeGoEnabled: goEnabled,
+            geminiApiKey: gemKey,
+            geminiModel: normalizeAiModelId(gemModelRaw || DEFAULT_GEMINI_MODEL, 'gemini'),
+            geminiBackupKeys: Array.isArray(src.geminiBackupKeys) ? src.geminiBackupKeys.filter(Boolean).slice(0, 5) : [],
+            geminiEnabled: gemEnabled
+        };
     }
 
-    function normalizeUsageStore(raw, nowMs = Date.now()) {
-        const today = getQuotaDayKey(nowMs);
-        const byKey = {};
-        if (raw && typeof raw === 'object' && raw.version === 2 && raw.byKey && typeof raw.byKey === 'object') {
-            for (const [fp, bucket] of Object.entries(raw.byKey)) {
-                const norm = normalizeBucket(bucket, nowMs, getRpdLimitFromBucketKey(fp));
-                // Keep active buckets for today or active cooldowns; drop stale unused buckets
-                if (norm.recentTimestamps.length > 0 || norm.recentTokens.length > 0 || norm.dayCount > 0 || norm.dailyExhausted || norm.cooldownUntil > nowMs) {
-                    byKey[fp] = norm;
-                }
-            }
-        } else if (raw && typeof raw === 'object' && Array.isArray(raw.recentTimestamps)) {
-            // Migrate legacy single-bucket state under __default__ cleanly
-            const norm = normalizeBucket(raw, nowMs, RPD_SOFT_LIMIT);
-            if (norm.dayKey === today && (norm.recentTimestamps.length > 0 || norm.dayCount > 0 || norm.cooldownUntil > nowMs)) {
-                byKey.__default__ = norm;
-            }
+    function getAiProviderConfig(settings, providerId) {
+        if (providerId === 'gemini') {
+            return { apiKey: settings.geminiApiKey || '', model: settings.geminiModel || DEFAULT_GEMINI_MODEL, enabled: settings.geminiEnabled !== false };
         }
-        return { version: 2, byKey };
+        return { apiKey: settings.opencodeGoApiKey || '', model: settings.opencodeGoModel || DEFAULT_AI_MODEL, enabled: settings.opencodeGoEnabled !== false };
     }
 
-    function getBucketForKey(apiKey, nowMs = Date.now(), model = DEFAULT_GEMINI_MODEL) {
-        const bKey = getBucketKey(apiKey, model);
-        const rpdLimit = getModelQuotaProfile(model).rpdLimit;
-        const existing = usageStore.byKey[bKey];
-        const norm = normalizeBucket(existing, nowMs, rpdLimit);
-        usageStore.byKey[bKey] = norm;
-        return norm;
+    function hasAnyConfiguredKey(settings) {
+        return Boolean(String(settings.opencodeGoApiKey || '').trim() || String(settings.geminiApiKey || '').trim());
     }
 
-    let usagePersistTimer = null;
-
-    function loadUsageState() {
-        if (usageLoaded) {
-            return Promise.resolve(usageStore);
+    function getAiProviderChain(settings, capability) {
+        let ids;
+        if (settings.aiProviderMode === 'multiple') {
+            ids = settings.aiProviderOrder.filter((id) => {
+                const cfg = getAiProviderConfig(settings, id);
+                return cfg.enabled && String(cfg.apiKey || '').trim();
+            });
+        } else {
+            ids = [settings.aiActiveProvider];
         }
-        if (!hasExtStorage) {
-            usageLoaded = true;
-            usageStore = normalizeUsageStore(usageStore);
-            return Promise.resolve(usageStore);
+        if (capability) {
+            ids = ids.filter((id) => {
+                const provider = getAiProvider(id);
+                return provider && provider.capabilities && provider.capabilities[capability];
+            });
         }
-        return extStorageGet({ [USAGE_STORAGE_KEY]: null }).then((res) => {
-            usageLoaded = true;
-            usageStore = normalizeUsageStore(res && res[USAGE_STORAGE_KEY]);
-            return usageStore;
+        return ids.map((id) => {
+            const provider = getAiProvider(id);
+            const cfg = getAiProviderConfig(settings, id);
+            return { providerId: id, adapter: provider, apiKey: cfg.apiKey || '', model: cfg.model || provider.defaultModel, enabled: cfg.enabled };
         });
     }
 
-    function persistUsageState(immediate = false) {
-        if (!hasExtStorage) return;
-        const flush = () => {
-            usagePersistTimer = null;
-            usageStore = normalizeUsageStore(usageStore);
-            extStorageSet({ [USAGE_STORAGE_KEY]: usageStore });
-        };
-        if (immediate || typeof setTimeout !== 'function') {
-            if (usagePersistTimer) {
-                clearTimeout(usagePersistTimer);
-                usagePersistTimer = null;
-            }
-            flush();
-            return;
-        }
-        if (usagePersistTimer) return;
-        usagePersistTimer = setTimeout(flush, 350);
-        if (usagePersistTimer && typeof usagePersistTimer.unref === 'function') {
-            usagePersistTimer.unref();
-        }
-    }
-
-    function getKeyUsageSnapshot(apiKey, nowMs = Date.now(), model = DEFAULT_GEMINI_MODEL) {
-        const profile = getModelQuotaProfile(model);
-        const bucket = getBucketForKey(apiKey, nowMs, profile.id);
-        let waitMs = 0;
-        if (bucket.cooldownUntil > nowMs) {
-            waitMs = Math.max(waitMs, bucket.cooldownUntil - nowMs);
-        }
-        if (bucket.recentTimestamps.length >= profile.rpmLimit) {
-            const oldest = bucket.recentTimestamps[0];
-            waitMs = Math.max(waitMs, (oldest + RPM_WINDOW_MS) - nowMs);
-        }
-        const tpmUsed = bucket.recentTokens.reduce((acc, item) => acc + item.tokens, 0);
-        if (profile.tpmLimit > 0 && tpmUsed >= profile.tpmLimit && bucket.recentTokens.length > 0) {
-            const oldestTok = bucket.recentTokens[0];
-            waitMs = Math.max(waitMs, (oldestTok.ts + RPM_WINDOW_MS) - nowMs);
-        }
-        const dailyExhausted = Boolean(bucket.dailyExhausted || bucket.dayCount >= profile.rpdLimit);
-        const clampedWait = Math.max(0, Math.ceil(waitMs));
-        return {
-            rpmUsed: bucket.recentTimestamps.length,
-            rpmLimit: profile.rpmLimit,
-            tpmUsed,
-            tpmLimit: profile.tpmLimit,
-            rpdUsed: bucket.dayCount,
-            rpdLimit: profile.rpdLimit,
-            waitMs: dailyExhausted ? 0 : clampedWait,
-            resetInSec: dailyExhausted ? 0 : Math.max(0, Math.ceil(clampedWait / 1000)),
-            dailyExhausted,
-            status: dailyExhausted ? 'daily_full' : (clampedWait > 0 ? 'cooldown' : 'ready')
-        };
-    }
-
-    /**
-     * Computes aggregate pool usage across [primary, ...backups] for the target model.
-     * If ANY key in the pool still has free slots, waitMs/resetInSec is 0.
-     * Otherwise reports the minimum waitMs until the soonest key resets.
-     */
-    function getPoolUsageSnapshot(keys, nowMs = Date.now(), model = DEFAULT_GEMINI_MODEL) {
-        const profile = getModelQuotaProfile(model);
-        const pool = Array.isArray(keys) && keys.length > 0 ? normalizeKeyPool(keys) : ['__default__'];
-        const perKey = pool.map(k => getKeyUsageSnapshot(k, nowMs, profile.id));
-        const rpmUsed = perKey.reduce((acc, s) => acc + s.rpmUsed, 0);
-        const tpmUsed = perKey.reduce((acc, s) => acc + (s.tpmUsed || 0), 0);
-        const rpdUsed = perKey.reduce((acc, s) => acc + s.rpdUsed, 0);
-        const rpmLimit = profile.rpmLimit * perKey.length;
-        const tpmLimit = profile.tpmLimit > 0 ? profile.tpmLimit * perKey.length : 0;
-        const rpdLimit = profile.rpdLimit * perKey.length;
-        const readyIdx = perKey.findIndex(s => s.status === 'ready');
-        const readyKeys = perKey.filter(s => s.status === 'ready').length;
-        const allDailyExhausted = perKey.length > 0 && perKey.every(s => s.dailyExhausted);
-
-        let waitMs = 0;
-        if (readyIdx === -1 && !allDailyExhausted) {
-            const nonExhaustedWaits = perKey.filter(s => !s.dailyExhausted && s.waitMs > 0).map(s => s.waitMs);
-            waitMs = nonExhaustedWaits.length > 0 ? Math.min(...nonExhaustedWaits) : 0;
-        }
-
-        return {
-            model: profile.id,
-            rpmUsed,
-            rpmLimit,
-            tpmUsed,
-            tpmLimit,
-            rpdUsed,
-            rpdLimit,
-            waitMs,
-            resetInSec: Math.max(0, Math.ceil(waitMs / 1000)),
-            dailyExhausted: allDailyExhausted,
-            totalKeys: perKey.length,
-            readyKeys,
-            activeKeyIndex: readyIdx,
-            perKey: perKey.map(s => ({
-                status: s.status,
-                rpmUsed: s.rpmUsed,
-                tpmUsed: s.tpmUsed,
-                rpdUsed: s.rpdUsed,
-                resetInSec: s.resetInSec,
-                dailyExhausted: s.dailyExhausted
-            }))
-        };
-    }
-
-    /**
-     * Backward-compatible snapshot helper (supports single key string, key array, or default bucket).
-     */
-    function getUsageSnapshot(keyOrKeys, nowMs = Date.now(), model = DEFAULT_GEMINI_MODEL) {
-        if (typeof keyOrKeys === 'number') {
-            return getKeyUsageSnapshot('__default__', keyOrKeys, model);
-        }
-        if (Array.isArray(keyOrKeys)) {
-            return getPoolUsageSnapshot(keyOrKeys, nowMs, model);
-        }
-        return getKeyUsageSnapshot(keyOrKeys || '__default__', nowMs, model);
-    }
-
-    /**
-     * Atomically selects the best ready key in `keys` for `model` and reserves one slot
-     * inside its 61s sliding window. Tight-quota models (e.g. Gemini 4 Hydrogen: 5 RPM / 250K TPM / 20 RPD)
-     * spread requests evenly across ready keys (least rpmUsed/rpdUsed/tpmUsed first) so no single key bottlenecks.
-     */
-    function reserveRequestSlotForPool(keys, options = {}) {
-        const pool = normalizeKeyPool(keys);
-        const effectivePool = pool.length > 0 ? pool : ['__default__'];
-        const countAgainstQuota = options.countAgainstQuota !== false;
-        const excludeSet = options.excludeKeys instanceof Set ? options.excludeKeys : new Set();
-        const profile = getModelQuotaProfile(options.model);
-        const estTokens = Math.max(0, Math.round(Number(options.estimatedTokens) || 0));
-
-        const job = async () => {
-            await loadUsageState();
-            const nowMs = Date.now();
-            const eligible = [];
-            const readyCandidates = [];
-
-            for (let i = 0; i < effectivePool.length; i++) {
-                const k = effectivePool[i];
-                if (excludeSet.has(k)) continue;
-                const snap = getKeyUsageSnapshot(k, nowMs, profile.id);
-                const candidate = { apiKey: k, keyIndex: i, snap };
-                eligible.push(candidate);
-                const fitsEstimatedTpm = profile.tpmLimit <= 0 || estTokens <= 0 || snap.tpmUsed === 0 || (snap.tpmUsed + estTokens) <= profile.tpmLimit;
-                if (!snap.dailyExhausted && snap.waitMs === 0 && fitsEstimatedTpm) {
-                    readyCandidates.push(candidate);
-                    if (!profile.balancedRotation) {
-                        break;
-                    }
-                }
-            }
-
-            if (readyCandidates.length > 0) {
-                if (profile.balancedRotation && readyCandidates.length > 1) {
-                    readyCandidates.sort((a, b) => (
-                        (a.snap.rpmUsed - b.snap.rpmUsed)
-                        || (a.snap.rpdUsed - b.snap.rpdUsed)
-                        || (a.snap.tpmUsed - b.snap.tpmUsed)
-                        || (a.keyIndex - b.keyIndex)
-                    ));
-                }
-                const picked = readyCandidates[0];
-                let tokenEntryRef = null;
-                if (countAgainstQuota) {
-                    const bucket = getBucketForKey(picked.apiKey, nowMs, profile.id);
-                    bucket.recentTimestamps.push(nowMs);
-                    bucket.dayCount += 1;
-                    if (profile.tpmLimit > 0 && estTokens > 0) {
-                        tokenEntryRef = { ts: nowMs, tokens: estTokens };
-                        bucket.recentTokens.push(tokenEntryRef);
-                    }
-                    persistUsageState();
-                }
-                return {
-                    allowed: true,
-                    apiKey: picked.apiKey,
-                    keyIndex: picked.keyIndex,
-                    tokenEntryTs: tokenEntryRef ? tokenEntryRef.ts : 0,
-                    usage: getPoolUsageSnapshot(effectivePool, nowMs, profile.id)
-                };
-            }
-
-            const poolSnap = getPoolUsageSnapshot(effectivePool, nowMs, profile.id);
-            if (eligible.length === 0) {
-                return { allowed: false, code: 'no_more_keys', waitMs: poolSnap.waitMs, usage: poolSnap };
-            }
-
-            const allEligibleDaily = eligible.every(e => e.snap.dailyExhausted);
-            if (allEligibleDaily) {
-                return { allowed: false, code: 'daily_limit', waitMs: 0, usage: poolSnap };
-            }
-
-            const waits = eligible.filter(e => !e.snap.dailyExhausted && e.snap.waitMs > 0).map(e => e.snap.waitMs);
-            const tpmWaits = [];
-            if (waits.length === 0 && profile.tpmLimit > 0) {
-                for (const e of eligible) {
-                    if (e.snap.dailyExhausted) continue;
-                    const b = getBucketForKey(e.apiKey, nowMs, profile.id);
-                    if (b.recentTokens.length > 0) {
-                        tpmWaits.push(Math.max(1000, (b.recentTokens[0].ts + RPM_WINDOW_MS) - nowMs));
-                    }
-                }
-            }
-            const minWaitMs = waits.length > 0
-                ? Math.min(...waits)
-                : (tpmWaits.length > 0 ? Math.min(...tpmWaits) : Math.max(2000, poolSnap.waitMs));
-            return { allowed: false, code: 'rate_wait', waitMs: minWaitMs, usage: poolSnap };
-        };
-
-        const chained = slotMutex.then(job, job);
-        slotMutex = chained.then(() => { }, () => { });
-        return chained;
-    }
-
-    /**
-     * Backward-compatible single-key slot reservation helper.
-     */
-    function reserveRequestSlot(options = {}) {
-        const key = options.apiKey || '__default__';
-        return reserveRequestSlotForPool([key], options);
-    }
-
-    function recordActualTokenUsage(apiKey, model, entryTs, totalTokens) {
-        const profile = getModelQuotaProfile(model);
-        const safeTokens = Math.round(Number(totalTokens) || 0);
-        if (profile.tpmLimit <= 0 || safeTokens <= 0) return;
-        const nowMs = Date.now();
-        const bucket = getBucketForKey(apiKey, nowMs, profile.id);
-        const target = entryTs > 0
-            ? bucket.recentTokens.find(item => item.ts === entryTs)
-            : null;
-        if (target) {
-            target.tokens = safeTokens;
+    function buildLegacySettings(opts = {}) {
+        const providerId = getAiProvider(opts.provider) ? opts.provider : 'opencode-go';
+        const settings = normalizeAiSettings({});
+        settings.aiProviderMode = 'single';
+        settings.aiActiveProvider = providerId;
+        if (providerId === 'gemini') {
+            settings.geminiApiKey = String(opts.apiKey || '').trim();
+            settings.geminiModel = normalizeAiModelId(opts.model || DEFAULT_GEMINI_MODEL, 'gemini');
         } else {
-            bucket.recentTokens.push({ ts: nowMs, tokens: safeTokens });
+            settings.opencodeGoApiKey = String(opts.apiKey || '').trim();
+            settings.opencodeGoModel = normalizeAiModelId(opts.model || DEFAULT_AI_MODEL, 'opencode-go');
         }
-        persistUsageState();
+        return settings;
+    }
+
+    async function readAiSettingsFromStorage() {
+        const raw = await extStorageGet(AI_SETTINGS_DEFAULTS);
+        return normalizeAiSettings(raw);
+    }
+
+    function legacyKeysFromMessage(msg) {
+        if (Array.isArray(msg && msg.apiKeys) && msg.apiKeys.length > 0) return [...msg.apiKeys];
+        return normalizeKeyPool(msg && msg.apiKey, msg && msg.backupKeys);
+    }
+
+    async function resolveAiSettingsForRequest(msg, fallbackKeySource, fallbackModel, providerOverride) {
+        const stored = await readAiSettingsFromStorage();
+        if (hasAnyConfiguredKey(stored)) return stored;
+        const keys = fallbackKeySource !== undefined ? normalizeKeyPool(fallbackKeySource) : legacyKeysFromMessage(msg);
+        if (keys.length === 0) return stored;
+        return buildLegacySettings({
+            apiKey: keys[0],
+            model: fallbackModel,
+            provider: providerOverride || (msg && msg.provider) || 'opencode-go'
+        });
+    }
+
+    function normalizeKeyPool(primaryKey, backupKeys) {
+        const first = Array.isArray(primaryKey) ? primaryKey[0] : primaryKey;
+        const key = String(first || '').trim();
+        return key ? [key] : [];
+    }
+
+    function getUsageSnapshot() {
+        return { model: DEFAULT_AI_MODEL, waitMs: 0, resetInSec: 0, dailyExhausted: false, totalKeys: 1, readyKeys: 1, activeKeyIndex: 0, perKey: [{ status: 'ready' }] };
+    }
+
+    function getPoolUsageSnapshot() {
+        return getUsageSnapshot();
     }
 
     function parseRetryDelayMs(rawBody, retryAfterHeader) {
-        if (retryAfterHeader) {
-            const num = Number(retryAfterHeader);
-            if (Number.isFinite(num) && num > 0) {
-                return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(num * 1000) + 500);
-            }
-            const asDate = Date.parse(retryAfterHeader);
-            if (Number.isFinite(asDate) && asDate > Date.now()) {
-                return Math.min(MAX_RETRY_DELAY_MS, (asDate - Date.now()) + 500);
-            }
-        }
-        try {
-            const parsed = JSON.parse(rawBody || '{}');
-            const details = parsed && parsed.error && parsed.error.details;
-            if (Array.isArray(details)) {
-                for (const d of details) {
-                    if (d && typeof d.retryDelay === 'string') {
-                        const m = d.retryDelay.match(/([\d.]+)\s*s/i);
-                        if (m) return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(parseFloat(m[1]) * 1000) + 800);
-                    }
-                }
-            }
-            const msg = (parsed && parsed.error && parsed.error.message) || '';
-            const m = msg.match(/retry\s+in\s+([\d.]+)\s*s/i);
-            if (m) return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(parseFloat(m[1]) * 1000) + 800);
-        } catch (e) { }
-        return 15000;
-    }
-
-    function applyServerCooldown(delayMs, apiKey = '__default__', model = DEFAULT_GEMINI_MODEL) {
-        const nowMs = Date.now();
-        const bucket = getBucketForKey(apiKey, nowMs, model);
-        bucket.cooldownUntil = Math.max(bucket.cooldownUntil, nowMs + delayMs);
-        persistUsageState();
-    }
-
-    function markKeyDailyExhausted(apiKey = '__default__', model = DEFAULT_GEMINI_MODEL) {
-        const nowMs = Date.now();
-        const rpdLimit = getModelQuotaProfile(model).rpdLimit;
-        const bucket = getBucketForKey(apiKey, nowMs, model);
-        bucket.dailyExhausted = true;
-        bucket.dayCount = Math.max(bucket.dayCount, rpdLimit);
-        persistUsageState(true);
+        return OpenCodeGo.parseRetryAfterMs(retryAfterHeader, rawBody) || 15000;
     }
 
     function classifyGeminiError(status, rawBody, retryAfterHeader) {
-        let message = '';
-        try {
-            const parsed = JSON.parse(rawBody || '{}');
-            message = (parsed && parsed.error && parsed.error.message) || '';
-        } catch (e) {
-            message = String(rawBody || '').slice(0, 180);
-        }
-
-        if (status === 429) {
-            const isDaily = /per\s*day|daily|rpd/i.test(message);
-            const retryAfterMs = parseRetryDelayMs(rawBody, retryAfterHeader);
-            return {
-                code: isDaily ? 'daily_limit' : 'rate_limit',
-                status,
-                retryAfterMs,
-                message: message || 'Rate limit exceeded'
-            };
-        }
-        if (status === 401 || status === 403 || (status === 400 && /api key|key not valid|permission/i.test(message))) {
-            return { code: 'invalid_key', status, message: message || 'Invalid API key' };
-        }
-        if (status === 404) {
-            return { code: 'model_error', status, message: message || 'Model unavailable' };
-        }
-        if (status >= 500) {
-            return { code: 'server_error', status, message: message || `Server error (${status})` };
-        }
-        return { code: 'api_error', status, message: message || `HTTP ${status}` };
+        return OpenCodeGo.formatError(status, rawBody, retryAfterHeader);
     }
 
     function extractTextFromResponse(data) {
-        const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
-        if (!Array.isArray(parts)) return '';
-        // Thinking models (e.g. gemini-4-hydrogen) may emit thought parts alongside JSON output
-        const nonThought = parts.filter(p => p && !p.thought && typeof p.text === 'string');
-        const chosen = nonThought.length > 0 ? nonThought : parts;
-        return chosen.map(p => (p && typeof p.text === 'string' ? p.text : '')).join('');
+        return OpenCodeGo.extractTextFromResponse(data);
     }
 
     function parseTranslationArray(rawText) {
@@ -701,336 +590,249 @@
         }
     }
 
-    /**
-     * Calls Gemini using the highest-priority available key in `keys`.
-     * Automatically fails over to backup keys on RPM cooldown, daily limit, 429, 403, or 5xx.
-     */
-    async function callGeminiWithFailover(keys, model, payload, opts = {}) {
-        const pool = normalizeKeyPool(keys);
-        if (pool.length === 0) {
-            return { ok: false, code: 'invalid_key', message: 'API key is missing' };
+    function geminiPayloadToMessages(payload) {
+        const messages = [];
+        const sysParts = payload && payload.systemInstruction && Array.isArray(payload.systemInstruction.parts)
+            ? payload.systemInstruction.parts
+            : [];
+        const sysText = sysParts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('\n').trim();
+        if (sysText) messages.push({ role: 'system', content: sysText });
+        const contents = payload && Array.isArray(payload.contents) ? payload.contents : [];
+        for (const item of contents) {
+            if (!item || !Array.isArray(item.parts)) continue;
+            const role = item.role === 'model' ? 'assistant' : 'user';
+            const text = item.parts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('\n').trim();
+            messages.push({ role, content: text });
         }
+        return messages;
+    }
 
-        const safeModel = String(model || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
-        const normModel = (safeModel === AUDIO_ALIGN_GEMINI_MODEL || safeModel === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL)
-            ? safeModel
-            : normalizeGeminiModelId(safeModel);
-        const url = `${API_BASE}/${encodeURIComponent(safeModel)}:generateContent`;
-        const triedKeys = new Set();
-        const attemptedKeys = [];
-        let lastFailure = null;
-
-        let bodyStr = '';
-        let estimatedTokens = 0;
-        try {
-            bodyStr = JSON.stringify(payload);
-        } catch (_e) {
-            bodyStr = '{}';
+    function geminiSchemaToOpenAI(schema) {
+        if (!schema || typeof schema !== 'object') return null;
+        if (Array.isArray(schema)) return schema.map(geminiSchemaToOpenAI);
+        const out = {};
+        if (schema.type) out.type = String(schema.type).toLowerCase();
+        if (schema.description) out.description = schema.description;
+        if (schema.enum) out.enum = schema.enum;
+        if (Array.isArray(schema.required)) out.required = schema.required.slice();
+        if (schema.items) out.items = geminiSchemaToOpenAI(schema.items);
+        if (schema.properties && typeof schema.properties === 'object') {
+            out.properties = {};
+            for (const [k, v] of Object.entries(schema.properties)) out.properties[k] = geminiSchemaToOpenAI(v);
+            out.additionalProperties = false;
         }
-        if (getModelQuotaProfile(normModel).tpmLimit > 0 && payload) {
-            try {
-                // Separate multimodal audio inlineData (~32 tok/sec for 16kHz PCM WAV) from text chars (~3.5 chars/tok)
-                // so a 38s WAV clip reserves ~4K realistic tokens instead of inflating to 80K and tripping false rate_wait.
-                let textChars = 0;
-                let audioTokens = 0;
-                const sysParts = payload.systemInstruction && Array.isArray(payload.systemInstruction.parts)
-                    ? payload.systemInstruction.parts : [];
-                for (let si = 0; si < sysParts.length; si += 1) {
-                    if (sysParts[si] && typeof sysParts[si].text === 'string') textChars += sysParts[si].text.length;
-                }
-                const contents = Array.isArray(payload.contents) ? payload.contents : [];
-                for (let ci = 0; ci < contents.length; ci += 1) {
-                    const parts = contents[ci] && Array.isArray(contents[ci].parts) ? contents[ci].parts : [];
-                    for (let pi = 0; pi < parts.length; pi += 1) {
-                        const part = parts[pi];
-                        if (!part) continue;
-                        if (typeof part.text === 'string') {
-                            textChars += part.text.length;
-                        } else if (part.inlineData && typeof part.inlineData.data === 'string') {
-                            const mime = String(part.inlineData.mimeType || '').toLowerCase();
-                            if (mime.startsWith('audio/')) {
-                                // Base64 16kHz 16-bit mono WAV: 32,000 raw bytes/sec ≈ 42,667 b64 chars/sec @ ~32 tok/sec
-                                audioTokens += Math.max(64, Math.ceil((part.inlineData.data.length / 42667) * 36));
-                            } else {
-                                audioTokens += 512;
-                            }
-                        }
-                    }
-                }
-                if (textChars === 0 && audioTokens === 0) {
-                    estimatedTokens = Math.min(80000, Math.max(256, Math.ceil((bodyStr.length / 3.5) * 2.15)));
-                } else {
-                    const textEst = Math.ceil((textChars / 3.5) * 2.15);
-                    estimatedTokens = Math.min(80000, Math.max(256, textEst + audioTokens + 512));
-                }
-            } catch (_e) {
-                estimatedTokens = 2000;
-            }
-        }
+        return out;
+    }
 
-        const recordAttempt = (keyTail, keyIndex, ok, status, code, elapsedMs, totalTokens = 0, detail = '') => {
-            const cleanDetail = String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-            const entry = {
-                model: normModel,
-                keyTail,
-                keyIndex,
-                totalKeys: pool.length,
-                ok,
-                status,
-                code,
-                detail: cleanDetail,
-                elapsedMs,
-                totalTokens
-            };
-            attemptedKeys.push(entry);
-            console.info('[Fix YouTube Subtitles] Gemini API:', {
-                model: normModel,
-                key: keyTail,
-                keyIndex: `${keyIndex + 1}/${pool.length}`,
-                ok,
-                status,
-                code,
-                detail: cleanDetail || undefined,
-                elapsedMs,
-                tokens: totalTokens
-            });
-            return entry;
-        };
-
-        for (let attempt = 0; attempt < pool.length; attempt++) {
-            const slot = await reserveRequestSlotForPool(pool, {
-                excludeKeys: triedKeys,
-                countAgainstQuota: opts.countAgainstQuota !== false,
-                model: normModel,
-                estimatedTokens
-            });
-
-            if (!slot.allowed) {
-                if (slot.code === 'no_more_keys' && lastFailure) {
-                    return { ...lastFailure, usage: getPoolUsageSnapshot(pool, Date.now(), normModel) };
-                }
-                const waitMs = slot.waitMs || 0;
-                return {
-                    ok: false,
-                    code: slot.code === 'no_more_keys' ? 'rate_wait' : slot.code,
-                    waitMs,
-                    retryAfterMs: waitMs,
-                    attemptedKeys,
-                    usage: slot.usage,
-                    message: slot.code === 'daily_limit'
-                        ? `Daily soft quota reached on all keys (${normModel})`
-                        : `RPM guard active (${Math.ceil(waitMs / 1000)}s)`
-                };
-            }
-
-            const activeKey = slot.apiKey;
-            const keyTail = formatApiKeyTail(activeKey);
-            triedKeys.add(activeKey);
-
-            const requestTimeoutMs = Math.max(0, Number(opts && opts.timeoutMs) || 0);
-            const t0 = Date.now();
-            let res;
-            let bodyText = '';
-            let abortCtrl = null;
-            let timeoutTimer = null;
-            try {
-                if (requestTimeoutMs > 0 && typeof AbortController === 'function') {
-                    abortCtrl = new AbortController();
-                }
-                const fetchInit = {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-goog-api-key': activeKey
-                    },
-                    body: bodyStr
-                };
-                if (abortCtrl) fetchInit.signal = abortCtrl.signal;
-                const fetchExec = async () => {
-                    const r = await fetch(url, fetchInit);
-                    const txt = await r.text();
-                    return { r, txt };
-                };
-                let fetched;
-                if (requestTimeoutMs > 0) {
-                    fetched = await Promise.race([
-                        fetchExec(),
-                        new Promise((_, reject) => {
-                            timeoutTimer = setTimeout(() => {
-                                if (abortCtrl) {
-                                    try { abortCtrl.abort(); } catch (_e) {}
-                                }
-                                const toErr = new Error(`Request timed out after ${requestTimeoutMs}ms`);
-                                toErr.isRequestTimeout = true;
-                                reject(toErr);
-                            }, requestTimeoutMs);
-                        })
-                    ]);
-                } else {
-                    fetched = await fetchExec();
-                }
-                res = fetched.r;
-                bodyText = fetched.txt;
-            } catch (netErr) {
-                const elapsedMs = Date.now() - t0;
-                const isTimeout = Boolean(
-                    (netErr && (netErr.isRequestTimeout || netErr.name === 'AbortError'))
-                    || (abortCtrl && abortCtrl.signal && abortCtrl.signal.aborted)
-                );
-                if (isTimeout) {
-                    const cooldownMs = Math.max(0, Number(opts && opts.cooldownOnTimeoutMs) || 0);
-                    if (cooldownMs > 0) {
-                        for (let pi = 0; pi < pool.length; pi += 1) {
-                            applyServerCooldown(cooldownMs, pool[pi], normModel);
-                        }
-                    }
-                    const toDetail = `Request timed out after ${requestTimeoutMs || elapsedMs}ms`;
-                    recordAttempt(keyTail, slot.keyIndex, false, 0, 'timeout', elapsedMs, 0, toDetail);
-                    lastFailure = {
-                        ok: false,
-                        elapsedMs,
-                        code: 'timeout',
-                        rootCode: 'timeout',
-                        rootStatus: 0,
-                        rootMessage: toDetail,
-                        usedKeyIndex: slot.keyIndex,
-                        usedKeyTail: keyTail,
-                        attemptedKeys,
-                        usage: getPoolUsageSnapshot(pool, Date.now(), normModel),
-                        message: toDetail
-                    };
-                    // Stalled endpoint should fail fast to the next fallback model instead of hanging per key
-                    return lastFailure;
-                }
-                const rawNetMsg = netErr && netErr.message ? String(netErr.message) : 'Network error';
-                const priorSrv = lastFailure && (lastFailure.rootCode === 'server_error' || lastFailure.code === 'server_error');
-                const priorStatus = (lastFailure && (lastFailure.rootStatus || lastFailure.status)) || 503;
-                const netDetail = (elapsedMs <= 25 && priorSrv)
-                    ? `${rawNetMsg} (browser throttle after HTTP ${priorStatus})`
-                    : rawNetMsg;
-                recordAttempt(keyTail, slot.keyIndex, false, 0, 'network', elapsedMs, 0, netDetail);
-                lastFailure = {
-                    ok: false,
-                    elapsedMs,
-                    code: 'network',
-                    rootCode: priorSrv ? 'server_error' : 'network',
-                    rootStatus: priorSrv ? priorStatus : 0,
-                    rootMessage: priorSrv ? (lastFailure.rootMessage || lastFailure.message || '') : rawNetMsg,
-                    usedKeyIndex: slot.keyIndex,
-                    usedKeyTail: keyTail,
-                    attemptedKeys,
-                    usage: getPoolUsageSnapshot(pool, Date.now(), normModel),
-                    message: netDetail
-                };
-                // Network error is shared across all keys; abort failover immediately
-                return lastFailure;
-            } finally {
-                if (timeoutTimer) clearTimeout(timeoutTimer);
-            }
-
-            const elapsedMs = Date.now() - t0;
-            if (!res.ok) {
-                const errInfo = classifyGeminiError(res.status, bodyText, res.headers && res.headers.get('retry-after'));
-                if (errInfo.code === 'rate_limit' && errInfo.retryAfterMs > 0) {
-                    applyServerCooldown(errInfo.retryAfterMs, activeKey, normModel);
-                } else if (errInfo.code === 'daily_limit') {
-                    markKeyDailyExhausted(activeKey, normModel);
-                } else if (errInfo.code === 'server_error') {
-                    // Brief cooldown on normal endpoints, or longer model-wide demotion when caller specifies
-                    // cooldownOnServerErrorMs (e.g. overloaded preview align model -> stay on healthy secondary).
-                    const srvCoolMs = Math.max(12000, Number(opts && opts.cooldownOnServerErrorMs) || 0);
-                    if (srvCoolMs > 12000) {
-                        for (let pi = 0; pi < pool.length; pi += 1) {
-                            applyServerCooldown(srvCoolMs, pool[pi], normModel);
-                        }
-                    } else {
-                        applyServerCooldown(12000, activeKey, normModel);
-                    }
-                }
-
-                recordAttempt(keyTail, slot.keyIndex, false, res.status, errInfo.code, elapsedMs, 0, errInfo.message);
-
-                lastFailure = {
-                    ok: false,
-                    elapsedMs,
-                    waitMs: errInfo.retryAfterMs || 0,
-                    rootCode: errInfo.code,
-                    rootStatus: res.status,
-                    rootMessage: errInfo.message,
-                    usedKeyIndex: slot.keyIndex,
-                    usedKeyTail: keyTail,
-                    attemptedKeys,
-                    usage: getPoolUsageSnapshot(pool, Date.now(), normModel),
-                    ...errInfo
-                };
-
-                const canFailover = ['rate_limit', 'daily_limit', 'invalid_key', 'server_error'].includes(errInfo.code);
-                if (canFailover && triedKeys.size < pool.length) {
-                    continue;
-                }
-                return lastFailure;
-            }
-
-            let data;
-            try {
-                data = JSON.parse(bodyText);
-            } catch (e) {
-                recordAttempt(keyTail, slot.keyIndex, false, res.status, 'parse_error', elapsedMs, 0, 'Invalid JSON response');
-                return {
-                    ok: false,
-                    elapsedMs,
-                    code: 'parse_error',
-                    status: res.status,
-                    usedKeyIndex: slot.keyIndex,
-                    usedKeyTail: keyTail,
-                    attemptedKeys,
-                    usage: getPoolUsageSnapshot(pool, Date.now(), normModel),
-                    message: 'Invalid JSON response'
-                };
-            }
-
-            const totalToks = data && data.usageMetadata && data.usageMetadata.totalTokenCount;
-            if (totalToks > 0 && opts.countAgainstQuota !== false) {
-                recordActualTokenUsage(activeKey, normModel, slot.tokenEntryTs || 0, totalToks);
-            }
-
-            recordAttempt(keyTail, slot.keyIndex, true, res.status, 'ok', elapsedMs, totalToks || 0);
-
-            return {
-                ok: true,
-                elapsedMs,
-                data,
-                usedKeyIndex: slot.keyIndex,
-                usedKeyTail: keyTail,
-                attemptedKeys,
-                usage: getPoolUsageSnapshot(pool, Date.now(), normModel)
-            };
-        }
-
-        return lastFailure || {
-            ok: false,
-            code: 'rate_wait',
-            usage: getPoolUsageSnapshot(pool, Date.now(), normModel),
-            message: 'No available API key'
+    function normalizeAiAttempt(entry, providerId, model, keyTail) {
+        return {
+            providerId,
+            model,
+            keyTail: (entry && entry.keyTail) || keyTail || '',
+            keyIndex: entry && typeof entry.keyIndex === 'number' ? entry.keyIndex : 0,
+            totalKeys: entry && typeof entry.totalKeys === 'number' ? entry.totalKeys : 1,
+            ok: Boolean(entry && entry.ok),
+            status: entry && typeof entry.status === 'number' ? entry.status : 0,
+            code: (entry && entry.code) || 'error',
+            detail: (entry && entry.detail) || '',
+            elapsedMs: entry && typeof entry.elapsedMs === 'number' ? entry.elapsedMs : 0,
+            totalTokens: entry && typeof entry.totalTokens === 'number' ? entry.totalTokens : 0
         };
     }
 
+    function collectAiAttempts(res, cfg, model, allAttempts) {
+        const keyTail = (res && res.usedKeyTail) || cfg.adapter.formatApiKeyTail(cfg.apiKey);
+        const raw = res && Array.isArray(res.attemptedKeys) && res.attemptedKeys.length > 0
+            ? res.attemptedKeys
+            : [{ keyTail, ok: Boolean(res && res.ok), status: (res && res.status) || 0, code: (res && res.code) || 'network', detail: (res && res.message) || '', elapsedMs: (res && res.elapsedMs) || 0, totalTokens: (res && res.usageDetail && res.usageDetail.totalTokens) || 0 }];
+        for (const entry of raw) allAttempts.push(normalizeAiAttempt(entry, cfg.providerId, model, keyTail));
+    }
+
+    function finalAiResult(res, cfg, model, allAttempts, extra = {}) {
+        const totalTokens = res && res.usageDetail ? (res.usageDetail.totalTokens || 0) : Number((res && res.usage) || 0);
+        const keyTail = (res && res.usedKeyTail) || cfg.adapter.formatApiKeyTail(cfg.apiKey);
+        const out = {
+            ...res,
+            providerId: cfg.providerId,
+            providerLabel: cfg.adapter.label,
+            model,
+            usedKeyIndex: 0,
+            usedKeyTail: keyTail,
+            elapsedMs: (res && res.elapsedMs) || 0,
+            waitMs: (res && (res.retryAfterMs || res.waitMs)) || 0,
+            retryAfterMs: (res && res.retryAfterMs) || 0,
+            totalTokens,
+            usage: getUsageSnapshot(),
+            attemptedKeys: allAttempts,
+            ...extra
+        };
+        if (!out.ok) {
+            out.rootCode = out.code;
+            out.rootStatus = out.status || 0;
+            out.rootMessage = out.message || '';
+            out.message = out.message || 'AI provider request failed';
+        }
+        return out;
+    }
+
+    function canTryNextAiProvider(code, settings, hasNext) {
+        if (!hasNext) return false;
+        if (code === 'invalid_key' || code === 'entitlement' || code === 'insufficient_balance') {
+            return Boolean(settings && settings.aiFallbackOnBilling);
+        }
+        return ['model_access', 'model_error', 'server_error', 'network', 'timeout', 'rate_limit', 'api_error'].includes(code);
+    }
+
+    async function routeAiChat(settings, request, options = {}) {
+        const normalized = normalizeAiSettings(settings);
+        const chain = getAiProviderChain(normalized, 'chat');
+        if (chain.length === 0) return { ok: false, code: 'invalid_key', status: 0, message: 'No AI provider configured', waitMs: 0, usage: getUsageSnapshot(), attemptedKeys: [] };
+        const allAttempts = [];
+        let firstFailedProvider = '';
+        let lastFailure = null;
+        for (let i = 0; i < chain.length; i += 1) {
+            const cfg = chain[i];
+            const hasNext = i + 1 < chain.length;
+            let model = cfg.model || cfg.adapter.defaultModel;
+            let res = await cfg.adapter.chat({
+                apiKey: cfg.apiKey,
+                model,
+                messages: request.messages || [],
+                json: Boolean(request.json),
+                jsonSchema: request.jsonSchema,
+                temperature: request.temperature,
+                maxTokens: request.maxTokens,
+                timeoutMs: options.timeoutMs || request.timeoutMs,
+                signal: options.signal || request.signal
+            });
+            collectAiAttempts(res, cfg, model, allAttempts);
+            let fallbackFromModel = '';
+            let fallbackReason = '';
+            let fallbackStatus = 0;
+            if (!res.ok && res.code === 'model_error' && cfg.adapter.fallbackModel && model !== cfg.adapter.fallbackModel) {
+                const fb = await cfg.adapter.chat({
+                    apiKey: cfg.apiKey,
+                    model: cfg.adapter.fallbackModel,
+                    messages: request.messages || [],
+                    json: Boolean(request.json),
+                    jsonSchema: request.jsonSchema,
+                    temperature: request.temperature,
+                    maxTokens: request.maxTokens,
+                    timeoutMs: options.timeoutMs || request.timeoutMs,
+                    signal: options.signal || request.signal
+                });
+                collectAiAttempts(fb, cfg, cfg.adapter.fallbackModel, allAttempts);
+                if (fb.ok) {
+                    fallbackFromModel = model;
+                    fallbackReason = res.code;
+                    fallbackStatus = res.status || 0;
+                    model = cfg.adapter.fallbackModel;
+                    res = fb;
+                }
+            }
+            const extra = {};
+            if (firstFailedProvider) extra.fallbackFromProvider = firstFailedProvider;
+            if (fallbackFromModel) {
+                extra.fallbackFromModel = fallbackFromModel;
+                extra.fallbackReason = fallbackReason;
+                extra.fallbackStatus = fallbackStatus;
+                extra.fallbackDetail = (lastFailure && lastFailure.message) || '';
+                extra.fallbackReasonLabel = fallbackStatus ? `HTTP ${fallbackStatus}` : fallbackReason;
+            }
+            if (res.ok) return finalAiResult(res, cfg, model, allAttempts, extra);
+            lastFailure = { ...res, providerId: cfg.providerId, providerLabel: cfg.adapter.label, model };
+            if (canTryNextAiProvider(res.code, normalized, hasNext)) {
+                if (!firstFailedProvider) firstFailedProvider = cfg.providerId;
+                continue;
+            }
+            return finalAiResult(res, cfg, model, allAttempts, extra);
+        }
+        const lastCfg = chain[chain.length - 1];
+        return finalAiResult(lastFailure || { ok: false, code: 'api_error', message: 'No provider available' }, lastCfg, lastFailure ? lastFailure.model : lastCfg.model, allAttempts, firstFailedProvider ? { fallbackFromProvider: firstFailedProvider } : {});
+    }
+
+    async function routeAiGenerateContent(settings, payload, options = {}) {
+        const normalized = normalizeAiSettings(settings);
+        const chain = getAiProviderChain(normalized, 'audio');
+        if (chain.length === 0) return { ok: false, code: 'model_error', status: 0, message: 'No configured provider supports audio alignment', waitMs: 0, usage: getUsageSnapshot(), attemptedKeys: [] };
+        const allAttempts = [];
+        let firstFailedProvider = '';
+        let lastFailure = null;
+        for (let i = 0; i < chain.length; i += 1) {
+            const cfg = chain[i];
+            const hasNext = i + 1 < chain.length;
+            const model = cfg.adapter.audioAlignModel || cfg.model;
+            const res = await cfg.adapter.generateContent({ apiKey: cfg.apiKey, model, payload, timeoutMs: options.timeoutMs, signal: options.signal });
+            collectAiAttempts(res, cfg, model, allAttempts);
+            const extra = firstFailedProvider ? { fallbackFromProvider: firstFailedProvider } : {};
+            if (res.ok) return finalAiResult(res, cfg, model, allAttempts, extra);
+            lastFailure = { ...res, model };
+            if (canTryNextAiProvider(res.code, normalized, hasNext)) {
+                if (!firstFailedProvider) firstFailedProvider = cfg.providerId;
+                continue;
+            }
+            return finalAiResult(res, cfg, model, allAttempts, extra);
+        }
+        const lastCfg = chain[chain.length - 1];
+        return finalAiResult(lastFailure || { ok: false, code: 'api_error', message: 'No provider available' }, lastCfg, (lastFailure && lastFailure.model) || lastCfg.model, allAttempts, firstFailedProvider ? { fallbackFromProvider: firstFailedProvider } : {});
+    }
+
+    async function callGeminiWithFailover(keys, model, payload, opts = {}) {
+        let settings = opts.settings;
+        if (!settings) {
+            settings = await readAiSettingsFromStorage();
+            if (!hasAnyConfiguredKey(settings)) {
+                const pool = normalizeKeyPool(keys);
+                if (pool.length === 0) {
+                    return { ok: false, code: 'invalid_key', message: 'API key is missing', waitMs: 0, usage: getUsageSnapshot(), attemptedKeys: [] };
+                }
+                settings = buildLegacySettings({
+                    apiKey: pool[0],
+                    model,
+                    provider: opts.provider || (payload && payload.__provider) || 'opencode-go'
+                });
+            }
+        }
+        const gen = payload && payload.generationConfig ? payload.generationConfig : {};
+        const json = Boolean(gen.responseMimeType === 'application/json' || gen.responseSchema);
+        const jsonSchema = gen.responseSchema ? geminiSchemaToOpenAI(gen.responseSchema) : null;
+        const messages = geminiPayloadToMessages(payload);
+        return routeAiChat(settings, {
+            messages,
+            json,
+            jsonSchema,
+            temperature: gen.temperature,
+            maxTokens: gen.maxOutputTokens
+        }, { timeoutMs: opts.timeoutMs });
+    }
+
     async function handleTestKey(msg) {
-        const apiKey = String((msg && msg.apiKey) || '').trim();
-        const model = String((msg && msg.model) || DEFAULT_GEMINI_MODEL).trim();
-        const keyTail = formatApiKeyTail(apiKey);
+        const apiKeyInput = String((msg && msg.apiKey) || '').trim();
+        const providerId = getAiProvider(msg && msg.provider) ? msg.provider : 'opencode-go';
+        let apiKey = apiKeyInput;
         if (!apiKey) {
-            return { ok: false, code: 'invalid_key', usedKeyTail: keyTail, message: 'API key is empty' };
+            const settings = await readAiSettingsFromStorage();
+            apiKey = String(getAiProviderConfig(settings, providerId).apiKey || '').trim();
+        }
+        const adapter = getAiProvider(providerId);
+        const model = normalizeAiModelId(msg && msg.model, providerId);
+        const keyTail = adapter.formatApiKeyTail(apiKey);
+        if (!apiKey) {
+            return { ok: false, code: 'invalid_key', provider: providerId, usedKeyTail: keyTail, message: 'API key is empty' };
         }
         try {
-            const result = await callGeminiWithFailover([apiKey], model, {
-                contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }],
-                generationConfig: { maxOutputTokens: 8, temperature: 0 }
-            });
-            if (!result.ok) return { ...result, usedKeyTail: result.usedKeyTail || keyTail };
-            return { ok: true, latencyMs: result.elapsedMs, model, usedKeyTail: result.usedKeyTail || keyTail, usage: result.usage };
+            const result = await adapter.validateKey(apiKey);
+            if (!result.ok) return { ...result, provider: providerId, usedKeyTail: result.usedKeyTail || keyTail };
+            return {
+                ok: true,
+                provider: providerId,
+                latencyMs: result.latencyMs,
+                model,
+                usedKeyTail: result.usedKeyTail || keyTail,
+                usage: result.usage
+            };
         } catch (err) {
-            return { ok: false, code: 'network', usedKeyTail: keyTail, message: err && err.message ? err.message : 'Network error' };
+            return { ok: false, code: 'network', provider: providerId, usedKeyTail: keyTail, message: err && err.message ? err.message : 'Network error' };
         }
     }
 
@@ -1167,6 +969,16 @@
             };
         }
 
+        if (!generationConfig.responseSchema) {
+            generationConfig.responseSchema = {
+                type: 'ARRAY',
+                items: {
+                    type: 'OBJECT',
+                    properties: { id: { type: 'INTEGER' }, t: { type: 'STRING' } },
+                    required: ['id', 't']
+                }
+            };
+        }
         return {
             systemInstruction: { parts: [{ text: sysLines.join('\n') }] },
             contents: [{ role: 'user', parts: [{ text: userLines.join('\n') }] }],
@@ -1178,7 +990,7 @@
         const keyPool = Array.isArray(msg && msg.apiKeys) && msg.apiKeys.length > 0
             ? normalizeKeyPool(msg.apiKeys)
             : normalizeKeyPool(msg && msg.apiKey, msg && msg.backupKeys);
-        const model = String((msg && msg.model) || DEFAULT_GEMINI_MODEL).trim();
+        const model = String((msg && msg.model) || DEFAULT_AI_MODEL).trim();
         const targetLangName = String((msg && msg.targetLangName) || 'English').trim();
         const targetLangCode = String((msg && msg.targetLangCode) || '').trim().toLowerCase();
         const videoTitle = String((msg && msg.videoTitle) || '').slice(0, 140);
@@ -1198,10 +1010,12 @@
         const prevContext = Array.isArray(msg && msg.prevContext) ? msg.prevContext : [];
         const nextContext = Array.isArray(msg && msg.nextContext) ? msg.nextContext : [];
 
-        if (keyPool.length === 0) return { ok: false, code: 'invalid_key', message: 'API key is missing' };
+        const requestSettings = await resolveAiSettingsForRequest(msg, keyPool, model, msg && msg.provider);
+        if (!hasAnyConfiguredKey(requestSettings) && keyPool.length === 0) {
+            return { ok: false, code: 'invalid_key', message: 'API key is missing', attemptedKeys: [], usage: getUsageSnapshot() };
+        }
         if (cues.length === 0) {
-            await loadUsageState();
-            return { ok: true, translations: {}, speakerTags: {}, spokenTexts: {}, speakerRoster: '', latencyMs: 0, usage: getPoolUsageSnapshot(keyPool, Date.now(), model) };
+            return { ok: true, translations: {}, speakerTags: {}, spokenTexts: {}, speakerRoster: '', latencyMs: 0, usage: getUsageSnapshot() };
         }
 
         let extractedRoster = '';
@@ -1283,53 +1097,32 @@
                 system: (payload && payload.systemInstruction && payload.systemInstruction.parts && payload.systemInstruction.parts[0] && payload.systemInstruction.parts[0].text) || '',
                 user: (payload && payload.contents && payload.contents[0] && payload.contents[0].parts && payload.contents[0].parts[0] && payload.contents[0].parts[0].text) || ''
             };
-            let effectiveModel = normalizeGeminiModelId(model);
-            let first = await callGeminiWithFailover(keyPool, effectiveModel, payload);
-            let fallbackMeta = null;
-
-            if (!first.ok && effectiveModel === HYDROGEN_GEMINI_MODEL && ['server_error', 'model_error', 'daily_limit', 'rate_limit', 'rate_wait', 'network'].includes(first.code)) {
-                const fallback = await callGeminiWithFailover(keyPool, DEFAULT_GEMINI_MODEL, payload);
-                const combinedAttempts = [
-                    ...(Array.isArray(first.attemptedKeys) ? first.attemptedKeys : []),
-                    ...(Array.isArray(fallback.attemptedKeys) ? fallback.attemptedKeys : [])
-                ];
-                if (fallback.ok) {
-                    const rootStatus = first.rootStatus || first.status || 0;
-                    const rootCode = first.rootCode || first.code || 'server_error';
-                    const rootDetail = first.rootMessage || first.message || '';
-                    const reasonTag = rootStatus > 0 ? `HTTP ${rootStatus}` : rootCode;
-                    fallbackMeta = {
-                        fallbackFromModel: HYDROGEN_GEMINI_MODEL,
-                        fallbackReason: rootCode,
-                        fallbackStatus: rootStatus,
-                        fallbackDetail: rootDetail,
-                        fallbackReasonLabel: reasonTag
-                    };
-                    effectiveModel = DEFAULT_GEMINI_MODEL;
-                    first = { ...fallback, attemptedKeys: combinedAttempts };
-                } else {
-                    return {
-                        ...first,
-                        model: effectiveModel,
-                        attemptedKeys: combinedAttempts,
-                        fallbackAttempted: true,
-                        fallbackFailedCode: fallback.code,
-                        fallbackFailedDetail: fallback.message,
-                        debugPrompt
-                    };
-                }
+            let effectiveModel = normalizeAiModelId(model, requestSettings.aiActiveProvider);
+            let first = await callGeminiWithFailover(keyPool, effectiveModel, payload, { settings: requestSettings });
+            let fallbackMeta = first.fallbackFromModel ? {
+                fallbackFromModel: first.fallbackFromModel,
+                fallbackReason: first.fallbackReason,
+                fallbackStatus: first.fallbackStatus,
+                fallbackDetail: first.fallbackDetail,
+                fallbackReasonLabel: first.fallbackReasonLabel
+            } : null;
+            if (first.fallbackFromProvider) {
+                if (fallbackMeta) fallbackMeta.fallbackFromProvider = first.fallbackFromProvider;
+                else fallbackMeta = { fallbackFromProvider: first.fallbackFromProvider };
             }
+            if (first.ok && first.model) effectiveModel = first.model;
 
             if (!first.ok) return { ...first, model: effectiveModel, debugPrompt };
 
             const attemptedKeys = Array.isArray(first.attemptedKeys) ? first.attemptedKeys.slice() : [];
-            const rawText = extractTextFromResponse(first.data);
+            const rawText = first.text || extractTextFromResponse(first.data);
             const arr = parseTranslationArray(rawText);
             if (!arr) {
+                const finishReason = (first.data && first.data.choices && first.data.choices[0] && first.data.choices[0].finish_reason)
+                    || (first.data && first.data.candidates && first.data.candidates[0] && first.data.candidates[0].finishReason);
                 const blockReason = first.data && first.data.promptFeedback && first.data.promptFeedback.blockReason;
-                const finishReason = first.data && first.data.candidates && first.data.candidates[0] && first.data.candidates[0].finishReason;
-                if (blockReason || finishReason === 'SAFETY' || finishReason === 'RECITATION' || finishReason === 'PROHIBITED_CONTENT') {
-                    return { ok: false, code: 'content_blocked', model: effectiveModel, ...(fallbackMeta || {}), usedKeyIndex: first.usedKeyIndex, usedKeyTail: first.usedKeyTail, attemptedKeys, usage: first.usage, debugPrompt, debugRawOutput: rawText || '', message: `Gemini response filtered (${blockReason || finishReason})` };
+                if (blockReason || finishReason === 'content_filter' || finishReason === 'SAFETY' || finishReason === 'RECITATION' || finishReason === 'PROHIBITED_CONTENT') {
+                    return { ok: false, code: 'content_blocked', model: effectiveModel, ...(fallbackMeta || {}), usedKeyIndex: first.usedKeyIndex, usedKeyTail: first.usedKeyTail, attemptedKeys, usage: first.usage, debugPrompt, debugRawOutput: rawText || '', message: `OpenCode Go response filtered (${blockReason || finishReason})` };
                 }
                 return { ok: false, code: 'parse_error', model: effectiveModel, ...(fallbackMeta || {}), usedKeyIndex: first.usedKeyIndex, usedKeyTail: first.usedKeyTail, attemptedKeys, usage: first.usage, debugPrompt, debugRawOutput: rawText || '', message: 'Model did not return valid JSON array' };
             }
@@ -1456,12 +1249,12 @@
                             user: (chunkPayload && chunkPayload.contents && chunkPayload.contents[0] && chunkPayload.contents[0].parts && chunkPayload.contents[0].parts[0] && chunkPayload.contents[0].parts[0].text) || ''
                         };
                     }
-                    const chunkRes = await callGeminiWithFailover(keyPool, effectiveModel, chunkPayload);
+                    const chunkRes = await callGeminiWithFailover(keyPool, effectiveModel, chunkPayload, { settings: requestSettings });
                     if (Array.isArray(chunkRes && chunkRes.attemptedKeys)) {
                         attemptedKeys.push(...chunkRes.attemptedKeys);
                     }
                     if (chunkRes && chunkRes.ok) {
-                        const cRaw = extractTextFromResponse(chunkRes.data) || '';
+                        const cRaw = chunkRes.text || extractTextFromResponse(chunkRes.data) || '';
                         repairRawParts.push(cRaw);
                         const cArr = parseTranslationArray(cRaw);
                         if (cArr) {
@@ -1484,12 +1277,12 @@
                         user: (retryPayload && retryPayload.contents && retryPayload.contents[0] && retryPayload.contents[0].parts && retryPayload.contents[0].parts[0] && retryPayload.contents[0].parts[0].text) || ''
                     };
                 }
-                const retry = await callGeminiWithFailover(keyPool, effectiveModel, retryPayload);
+                const retry = await callGeminiWithFailover(keyPool, effectiveModel, retryPayload, { settings: requestSettings });
                 if (Array.isArray(retry && retry.attemptedKeys)) {
                     attemptedKeys.push(...retry.attemptedKeys);
                 }
                 if (retry.ok) {
-                    const mRaw = extractTextFromResponse(retry.data) || '';
+                    const mRaw = retry.text || extractTextFromResponse(retry.data) || '';
                     debugRetryRawOutput = debugRetryRawOutput ? `${debugRetryRawOutput}\n---\n${mRaw}` : mRaw;
                     const retryArr = parseTranslationArray(mRaw);
                     if (retryArr) {
@@ -1500,6 +1293,8 @@
 
             return {
                 ok: true,
+                providerId: first.providerId,
+                providerLabel: first.providerLabel,
                 model: effectiveModel,
                 ...(fallbackMeta || {}),
                 translations,
@@ -1523,32 +1318,45 @@
         }
     }
 
-    function readConfiguredKeysFromStorage() {
-        if (!hasExtStorage) return Promise.resolve([]);
-        return extStorageGet({ geminiApiKey: '', geminiBackupKeys: [] })
-            .then((res) => normalizeKeyPool(res && res.geminiApiKey, res && res.geminiBackupKeys));
+    async function readConfiguredKeyFromStorage(providerId = 'opencode-go') {
+        const settings = await readAiSettingsFromStorage();
+        const adapter = getAiProvider(providerId) || getAiProvider('opencode-go');
+        return String(getAiProviderConfig(settings, adapter.id).apiKey || '').trim();
     }
 
     async function handleGetUsage(msg) {
-        await loadUsageState();
-        let pool = Array.isArray(msg && msg.apiKeys) && msg.apiKeys.length > 0
-            ? normalizeKeyPool(msg.apiKeys)
-            : normalizeKeyPool(msg && msg.apiKey, msg && msg.backupKeys);
-        if (pool.length === 0) {
-            pool = await readConfiguredKeysFromStorage();
-        }
-        let targetModel = msg && msg.model ? msg.model : '';
-        if (!targetModel && hasExtStorage) {
-            const st = await extStorageGet({ geminiModel: DEFAULT_GEMINI_MODEL });
-            targetModel = (st && st.geminiModel) || DEFAULT_GEMINI_MODEL;
-        }
-        const normModel = normalizeGeminiModelId(targetModel);
-        return { ok: true, model: normModel, usage: getPoolUsageSnapshot(pool, Date.now(), normModel) };
+        const providerId = getAiProvider(msg && msg.provider) ? msg.provider : 'opencode-go';
+        const adapter = getAiProvider(providerId);
+        const settings = await readAiSettingsFromStorage();
+        let apiKey = String((msg && (msg.apiKey || (Array.isArray(msg.apiKeys) && msg.apiKeys[0]))) || '').trim();
+        if (!apiKey) apiKey = String(getAiProviderConfig(settings, providerId).apiKey || '').trim();
+        const targetModel = normalizeAiModelId(msg && msg.model, providerId);
+        if (!apiKey) return { ok: false, provider: providerId, code: 'invalid_key', model: targetModel, message: 'API key is missing' };
+        if (!adapter.getUsage) return { ok: true, provider: providerId, model: targetModel, usage: null };
+        const res = await adapter.getUsage(apiKey);
+        if (!res.ok) return { ...res, provider: providerId, model: targetModel };
+        return { ok: true, provider: providerId, model: targetModel, usage: res.usage, latencyMs: res.elapsedMs };
+    }
+
+    async function handleListModels(msg) {
+        const providerId = getAiProvider(msg && msg.provider) ? msg.provider : 'opencode-go';
+        const adapter = getAiProvider(providerId);
+        let apiKey = String((msg && msg.apiKey) || '').trim();
+        if (!apiKey) apiKey = await readConfiguredKeyFromStorage(providerId);
+        const models = await adapter.listModels({ apiKey, force: Boolean(msg && msg.force) });
+        return {
+            ok: true,
+            provider: providerId,
+            providerLabel: adapter.label,
+            models,
+            defaultModel: adapter.defaultModel,
+            fallbackModel: adapter.fallbackModel
+        };
     }
 
     function resetUsageForTesting() {
-        usageLoaded = true;
-        usageStore = { version: 2, byKey: {} };
+        OpenCodeGo.resetSessionForTests();
+        geminiModelCache = null;
     }
 
     const DUB_OFFSCREEN_PATH = 'tts-offscreen.html';
@@ -1592,6 +1400,9 @@
             try {
                 const rLex = await fetch(lexUrl);
                 if (!rLex || !rLex.ok) return false;
+                const dlUrl = String(rawExtApi.runtime.getURL('src/model-downloader.js') || '');
+                const rDl = await fetch(dlUrl);
+                if (rDl && rDl.ok) return true;
                 const cfgUrl = String(rawExtApi.runtime.getURL('tts/supertonic3/tts.json') || '');
                 const rCfg = await fetch(cfgUrl);
                 return Boolean(rCfg && rCfg.ok);
@@ -2564,11 +2375,6 @@
             maxOutputTokens: 8192,
             responseMimeType: 'application/json'
         };
-        const targetModel = String((opts && opts.model) || '').trim().toLowerCase();
-        const omitThinkingConfig = Boolean(opts && opts.omitThinkingConfig);
-        if (!omitThinkingConfig && (targetModel === AUDIO_ALIGN_GEMINI_MODEL || targetModel === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL)) {
-            generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
-        }
 
         return {
             contents: [{
@@ -2623,11 +2429,12 @@
         }
     }
 
-    let secondaryAlignConsecTimeouts = 0;
-
     async function handleAudioAlignWindow(msg) {
-        const keyPool = normalizeKeyPool(msg && msg.apiKey, msg && msg.backupKeys);
-        if (keyPool.length === 0) return { ok: false, code: 'invalid_key', message: 'API key is missing' };
+        const alignKeys = legacyKeysFromMessage(msg);
+        const alignSettings = await resolveAiSettingsForRequest(msg, alignKeys, AUDIO_ALIGN_AI_MODEL, msg && msg.provider);
+        if (!hasAnyConfiguredKey(alignSettings) && alignKeys.length === 0) {
+            return { ok: false, code: 'invalid_key', message: 'API key is missing' };
+        }
         const wavB64 = String((msg && msg.wavB64) || '').trim();
         if (!wavB64 || wavB64.length < 256) return { ok: false, code: 'invalid_audio', message: 'Empty audio slice' };
         const targetLangCode = String((msg && msg.targetLangCode) || '').trim();
@@ -2638,15 +2445,7 @@
         const winStartSec = Number(msg && msg.winStartSec) || 0;
         const winEndSec = Number(msg && msg.winEndSec) || (winStartSec + 38);
         const rawCues = Array.isArray(msg && msg.rawCues) ? msg.rawCues : [];
-        const requestedModel = normalizeAudioAlignModelId(msg && msg.model);
-        const failoverChain = requestedModel === HYDROGEN_GEMINI_MODEL
-            ? [HYDROGEN_GEMINI_MODEL, AUDIO_ALIGN_GEMINI_MODEL, SECONDARY_AUDIO_ALIGN_GEMINI_MODEL, DEFAULT_GEMINI_MODEL]
-            : (requestedModel === AUDIO_ALIGN_GEMINI_MODEL
-                ? [AUDIO_ALIGN_GEMINI_MODEL, SECONDARY_AUDIO_ALIGN_GEMINI_MODEL, DEFAULT_GEMINI_MODEL]
-                : (requestedModel === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL
-                    ? [SECONDARY_AUDIO_ALIGN_GEMINI_MODEL, DEFAULT_GEMINI_MODEL]
-                    : [DEFAULT_GEMINI_MODEL]));
-
+        const requestedModel = AUDIO_ALIGN_AI_MODEL;
         const winDur = Math.max(0.5, winEndSec - winStartSec);
         const countWords = countAudioAlignSpokenUnits;
         let expectedEndRel = 0;
@@ -2714,54 +2513,9 @@
         };
 
         const explicitReqTimeoutMs = Math.max(0, Number(msg && msg.requestTimeoutMs) || 0);
-        const isBackgroundLookaheadWin = winStartSec >= 25 && !Boolean(msg && msg.isWarmup);
-        const resolveAlignCallOpts = (fi, forceFullCoverage) => {
-            const mdl = failoverChain[fi] || '';
-            if (explicitReqTimeoutMs > 0) {
-                return {
-                    timeoutMs: explicitReqTimeoutMs,
-                    cooldownOnTimeoutMs: fi + 1 < failoverChain.length ? 35000 : 0
-                };
-            }
-            const hasMoreFallbacks = fi + 1 < failoverChain.length;
-            // Fast-fail overloaded preview gemini-3.8-flash (9.5-11s) and demote for 120s/90s so
-            // subsequent windows jump straight to fast, accurate gemini-3.5-flash (5-11s) instead
-            // of hanging 20s per window. Never put a timeout cooldown on gemini-3.5-flash so it is
-            // never skipped into weak flash-lite on the next window!
-            if (mdl === AUDIO_ALIGN_GEMINI_MODEL && hasMoreFallbacks) {
-                const fastPrimaryMs = isBackgroundLookaheadWin ? 11000 : 9500;
-                return {
-                    timeoutMs: forceFullCoverage ? Math.min(fastPrimaryMs, 10000) : fastPrimaryMs,
-                    cooldownOnTimeoutMs: 120000,
-                    cooldownOnServerErrorMs: 90000
-                };
-            }
-            if (mdl === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL && hasMoreFallbacks) {
-                const secMs = isBackgroundLookaheadWin ? 15000 : 13500;
-                return {
-                    timeoutMs: forceFullCoverage ? Math.min(secMs, 13000) : secMs,
-                    cooldownOnTimeoutMs: secondaryAlignConsecTimeouts >= 1 ? 60000 : 0
-                };
-            }
-            let timeoutMs = isBackgroundLookaheadWin
-                ? (hasMoreFallbacks ? 18000 : 16000)
-                : (hasMoreFallbacks ? 15000 : 13000);
-            if (forceFullCoverage) {
-                timeoutMs = Math.min(timeoutMs, hasMoreFallbacks ? (isBackgroundLookaheadWin ? 16000 : 12000) : 11000);
-            }
-            return {
-                timeoutMs,
-                cooldownOnTimeoutMs: hasMoreFallbacks ? 35000 : 0
-            };
-        };
-
-        const isThinkingConfigError = (res) => Boolean(
-            res && !res.ok && res.code === 'api_error'
-            && /thinking/i.test(String(res.message || res.rootMessage || ''))
-        );
-
+        const timeoutMs = explicitReqTimeoutMs > 0 ? explicitReqTimeoutMs : 52000;
         const runOneAlignAttempt = async (forceFullCoverage) => {
-            const buildPayloadForModel = (mdl, omitThinkingConfig = false) => buildAudioAlignPromptPayload(wavB64, winStartSec, winEndSec, rawCues, targetLangName, videoTitle, channelName, {
+            const payload = buildAudioAlignPromptPayload(wavB64, winStartSec, winEndSec, rawCues, targetLangName, videoTitle, channelName, {
                 targetLangCode,
                 sourceLangName,
                 speakerCountMode: msg && msg.speakerCountMode,
@@ -2772,83 +2526,28 @@
                 audioPrefixSec,
                 voiceAnchors,
                 forceFullCoverage,
-                omitThinkingConfig,
-                model: mdl
+                model: requestedModel
             });
-            let effectiveModel = failoverChain[0];
-            let first = await callGeminiWithFailover(keyPool, effectiveModel, buildPayloadForModel(effectiveModel, false), resolveAlignCallOpts(0, forceFullCoverage));
-            if (effectiveModel === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL) {
-                if (first.ok) secondaryAlignConsecTimeouts = 0;
-                else if (first.code === 'timeout') secondaryAlignConsecTimeouts += 1;
-            }
-            let combinedAttempts = Array.isArray(first.attemptedKeys) ? first.attemptedKeys.slice() : [];
-            if (isThinkingConfigError(first)) {
-                const retryNoThink = await callGeminiWithFailover(keyPool, effectiveModel, buildPayloadForModel(effectiveModel, true), resolveAlignCallOpts(0, forceFullCoverage));
-                if (Array.isArray(retryNoThink.attemptedKeys)) {
-                    combinedAttempts = combinedAttempts.concat(retryNoThink.attemptedKeys);
-                }
-                first = { ...retryNoThink, attemptedKeys: combinedAttempts };
-            }
-            for (let fi = 1; !first.ok && fi < failoverChain.length; fi += 1) {
-                const canFailoverErr = ['server_error', 'model_error', 'daily_limit', 'rate_limit', 'rate_wait', 'network', 'timeout'].includes(first.code)
-                    || isThinkingConfigError(first);
-                if (!canFailoverErr) break;
-                const nextMdl = failoverChain[fi];
-                let fallback = await callGeminiWithFailover(keyPool, nextMdl, buildPayloadForModel(nextMdl, false), resolveAlignCallOpts(fi, forceFullCoverage));
-                if (Array.isArray(fallback.attemptedKeys)) {
-                    combinedAttempts = combinedAttempts.concat(fallback.attemptedKeys);
-                }
-                if (isThinkingConfigError(fallback)) {
-                    const fbNoThink = await callGeminiWithFailover(keyPool, nextMdl, buildPayloadForModel(nextMdl, true), resolveAlignCallOpts(fi, forceFullCoverage));
-                    if (Array.isArray(fbNoThink.attemptedKeys)) {
-                        combinedAttempts = combinedAttempts.concat(fbNoThink.attemptedKeys);
-                    }
-                    fallback = { ...fbNoThink, attemptedKeys: combinedAttempts };
-                }
-                // Retry gemini-3.5-flash once ONLY on fast HTTP 503 server_error (never after a 15s timeout,
-                // which previously burned 26s+16s=42s per window and stalled playback on AUTO_PAUSE_UNTRANSLATED).
-                if (
-                    !fallback.ok
-                    && nextMdl === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL
-                    && isBackgroundLookaheadWin
-                    && !explicitReqTimeoutMs
-                    && fallback.code === 'server_error'
-                ) {
-                    const secRetry = await callGeminiWithFailover(keyPool, nextMdl, buildPayloadForModel(nextMdl, false), {
-                        timeoutMs: 13500,
-                        cooldownOnTimeoutMs: 0
-                    });
-                    if (Array.isArray(secRetry.attemptedKeys)) {
-                        combinedAttempts = combinedAttempts.concat(secRetry.attemptedKeys);
-                    }
-                    if (secRetry.ok) {
-                        fallback = { ...secRetry, attemptedKeys: combinedAttempts };
-                    }
-                }
-                if (nextMdl === SECONDARY_AUDIO_ALIGN_GEMINI_MODEL) {
-                    if (fallback.ok) secondaryAlignConsecTimeouts = 0;
-                    else if (fallback.code === 'timeout') secondaryAlignConsecTimeouts += 1;
-                }
-                if (fallback.ok) {
-                    effectiveModel = nextMdl;
-                    first = { ...fallback, attemptedKeys: combinedAttempts };
-                    break;
-                }
-                const preferFirst = first.code !== 'rate_wait' && fallback.code === 'rate_wait';
-                first = { ...(preferFirst ? first : fallback), attemptedKeys: combinedAttempts };
-            }
-            if (!first.ok) return { ok: false, first, effectiveModel, parsed: null, cov: { ok: false, maxEndRel: 0, words: 0 } };
-            const rawText = extractTextFromResponse(first.data).trim();
+            const res = await routeAiGenerateContent(alignSettings, payload, { timeoutMs });
+            const normalized = {
+                ...res,
+                model: res.model || requestedModel,
+                usedKeyIndex: 0,
+                totalTokens: res.usageDetail ? res.usageDetail.totalTokens : (res.usage || 0),
+                usage: getUsageSnapshot()
+            };
+            const effectiveModel = normalized.model;
+            if (!normalized.ok) return { ok: false, first: normalized, effectiveModel, parsed: null, cov: { ok: false, maxEndRel: 0, words: 0 } };
+            const rawText = (normalized.text || extractTextFromResponse(normalized.data)).trim();
             const parsed = parseAudioAlignResponse(rawText);
             const cov = evaluateCoverage(parsed && parsed.cues);
-            return { ok: true, first, effectiveModel, parsed, cov };
+            return { ok: true, first: normalized, effectiveModel, parsed, cov };
         };
 
         try {
             const alignAttempt0StartMs = Date.now();
             let best = await runOneAlignAttempt(false);
             if (!best.ok) return { ...best.first, model: best.effectiveModel };
-
             const attempt0ElapsedMs = Date.now() - alignAttempt0StartMs;
             const hasUsablePartialCues = Boolean(best.parsed && Array.isArray(best.parsed.cues) && best.parsed.cues.length > 0);
             const shouldRetryCoverage = !hasUsablePartialCues || (!best.cov.ok && attempt0ElapsedMs < 16000);
@@ -2869,13 +2568,12 @@
                     best.first = { ...best.first, attemptedKeys: mergedAttempts };
                 }
             }
-
             if (!best.parsed || !Array.isArray(best.parsed.cues) || best.parsed.cues.length === 0) {
                 return {
                     ok: false,
                     code: 'parse_error',
                     model: best.effectiveModel,
-                    usedKeyIndex: best.first.usedKeyIndex,
+                    usedKeyIndex: 0,
                     usedKeyTail: best.first.usedKeyTail,
                     attemptedKeys: best.first.attemptedKeys,
                     usage: best.first.usage,
@@ -2887,7 +2585,7 @@
                     ok: false,
                     code: 'incomplete_coverage',
                     model: best.effectiveModel,
-                    usedKeyIndex: best.first.usedKeyIndex,
+                    usedKeyIndex: 0,
                     usedKeyTail: best.first.usedKeyTail,
                     attemptedKeys: best.first.attemptedKeys,
                     usage: best.first.usage,
@@ -2896,14 +2594,16 @@
             }
             return {
                 ok: true,
+                providerId: best.first.providerId,
+                providerLabel: best.first.providerLabel,
                 model: best.effectiveModel,
                 roster: best.parsed.roster || '',
                 rawItems: best.parsed.cues,
                 latencyMs: best.first.elapsedMs,
-                usedKeyIndex: best.first.usedKeyIndex,
+                usedKeyIndex: 0,
                 usedKeyTail: best.first.usedKeyTail,
                 attemptedKeys: best.first.attemptedKeys,
-                totalTokens: (best.first.data && best.first.data.usageMetadata && best.first.data.usageMetadata.totalTokenCount) || 0,
+                totalTokens: best.first.totalTokens || 0,
                 usage: best.first.usage
             };
         } catch (err) {
@@ -2913,10 +2613,12 @@
 
     function dispatchRuntimeMessage(msg, sender) {
         if (!msg || typeof msg.type !== 'string') return undefined;
+        if (msg.type.startsWith('DUB_LIVE_')) return Promise.resolve({ ok: false, reason: 'unsupported' });
         if (msg.type === 'GEMINI_TEST_KEY') return handleTestKey(msg);
         if (msg.type === 'GEMINI_TRANSLATE_BATCH') return handleTranslateBatch(msg);
         if (msg.type === 'GEMINI_AUDIO_ALIGN_WINDOW') return handleAudioAlignWindow(msg);
         if (msg.type === 'GEMINI_GET_USAGE') return handleGetUsage(msg);
+        if (msg.type === 'OPENCODE_GO_MODELS' || msg.type === 'AI_LIST_MODELS') return handleListModels(msg);
         if (msg.type === 'LOOKUP_WORD') return handleLookupWord(msg);
         if (msg.type === 'CLEAR_MODEL_CACHE') return handleClearModelCache();
         if (msg.type === 'DUB_GET_CAPABILITIES') {
@@ -3008,25 +2710,6 @@
             && typeof senderTabId === 'number'
             && senderTabId !== claimedDubOwnerTabId
         );
-        if (msg.type === 'DUB_LIVE_PREFETCH') {
-            if (isNonOwnerStop) return Promise.resolve({ ok: false, aborted: true, reason: 'yielded_to_other_tab' });
-            return forwardToDubOffscreen('LIVE_TRANSLATE_PREFETCH', msg, sender);
-        }
-        if (msg.type === 'DUB_LIVE_PLAY') {
-            if (isNonOwnerStop) return Promise.resolve({ ok: false, aborted: true, reason: 'yielded_to_other_tab' });
-            return forwardToDubOffscreen('LIVE_TRANSLATE_PLAY', msg, sender);
-        }
-        if (msg.type === 'DUB_LIVE_VOICE_PREVIEW') return forwardToDubOffscreen('LIVE_VOICE_PREVIEW', msg, sender);
-        if (msg.type === 'DUB_LIVE_VOICE_PREVIEW_STOP') return forwardToDubOffscreen('LIVE_VOICE_PREVIEW_STOP', msg, sender);
-        if (msg.type === 'DUB_LIVE_ANALYZE_SPEAKERS') {
-            if (isNonOwnerStop) return Promise.resolve({ ok: false, aborted: true, reason: 'yielded_to_other_tab' });
-            return forwardToDubOffscreen('LIVE_ANALYZE_SPEAKERS', msg, sender);
-        }
-        if (msg.type === 'DUB_LIVE_STOP') {
-            if (isNonOwnerStop) return Promise.resolve({ ok: true, ignoredNonOwner: true });
-            return forwardToDubOffscreen('LIVE_TRANSLATE_STOP', msg, sender);
-        }
-        if (msg.type === 'DUB_LIVE_PRUNE_CACHE') return forwardToDubOffscreen('LIVE_PRUNE_CACHE', msg, sender);
         if (msg.type === 'DUB_VIDEO_CLOSED') {
             const tabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : (msg && msg.tabId);
             return reclaimDubResourcesForTab(tabId);
@@ -3122,25 +2805,49 @@
         }
     }
 
+    if (hasExtStorage) {
+        extStorageGet({
+            ...AI_SETTINGS_DEFAULTS,
+            aiProviders: null,
+            dubLiveModel: '',
+            dubLiveTranslate: false,
+            dubLiveTranslateUserSet: false
+        }).then((raw) => {
+            const normalized = normalizeAiSettings(raw);
+            const patch = {};
+            if (raw && raw.aiProviders) {
+                for (const key of Object.keys(AI_SETTINGS_DEFAULTS)) patch[key] = normalized[key];
+                patch.aiProviders = null;
+            }
+            if (raw && raw.dubLiveModel) patch.dubLiveModel = '';
+            if (raw && raw.dubLiveTranslate) patch.dubLiveTranslate = false;
+            if (Object.keys(patch).length > 0) extStorageSet(patch);
+        }).catch(() => { });
+    }
+
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {
+            DEFAULT_AI_MODEL,
+            AUDIO_ALIGN_AI_MODEL,
             DEFAULT_GEMINI_MODEL,
             AUDIO_ALIGN_GEMINI_MODEL,
-            SECONDARY_AUDIO_ALIGN_GEMINI_MODEL,
-            HYDROGEN_GEMINI_MODEL,
-            MODEL_QUOTA_PROFILES,
+            normalizeAiModelId,
             normalizeGeminiModelId,
+            normalizeAiSettings,
+            getAiProvider,
+            getAiProviderConfig,
+            getAiProviderChain,
+            buildLegacySettings,
+            routeAiChat,
+            routeAiGenerateContent,
+            geminiChat,
+            geminiGenerateContent,
+            geminiListModels,
+            geminiValidateKey,
+            geminiGetUsage,
+            formatGeminiError,
             normalizeAudioAlignModelId,
-            getModelQuotaProfile,
             formatApiKeyTail,
-            MAX_BACKUP_KEYS,
-            RPM_SAFE_LIMIT,
-            RPM_WINDOW_MS,
-            RPD_SOFT_LIMIT,
-            getQuotaDayKey,
-            getKeyFingerprint,
-            getBucketKey,
-            getRpdLimitFromBucketKey,
             normalizeKeyPool,
             parseRetryDelayMs,
             classifyGeminiError,
@@ -3148,19 +2855,16 @@
             buildBatchPromptPayload,
             buildAudioAlignPromptPayload,
             parseAudioAlignResponse,
-            reserveRequestSlot,
-            reserveRequestSlotForPool,
-            applyServerCooldown,
-            markKeyDailyExhausted,
-            getKeyUsageSnapshot,
             getPoolUsageSnapshot,
             getUsageSnapshot,
             callGeminiWithFailover,
+            readAiSettingsFromStorage,
             resetUsageForTesting,
             handleTestKey,
             handleTranslateBatch,
             handleAudioAlignWindow,
-            handleGetUsage
+            handleGetUsage,
+            handleListModels
         };
     }
 })();

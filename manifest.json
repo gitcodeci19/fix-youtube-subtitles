@@ -27,6 +27,7 @@
   },
   "host_permissions": [
     "https://www.youtube.com/*",
+    "https://opencode.ai/*",
     "https://generativelanguage.googleapis.com/*"
   ],
   "background": {

@@ -66,9 +66,6 @@
             const u = String(raw || '').trim();
             return (u && u.length <= 1024 && /^https:\/\/(?:[a-z0-9-]+\.)?(?:ggpht\.com|googleusercontent\.com)\//i.test(u)) ? u : '';
         };
-    const isContinuationPair = typeof subHelpers.isContinuationPair === 'function'
-        ? subHelpers.isContinuationPair
-        : () => false;
     const formatDisplayCueText = typeof subHelpers.formatDisplayCueText === 'function'
         ? subHelpers.formatDisplayCueText
         : (items, idx) => (items && items[idx] ? String(items[idx].text || '') : '');
@@ -76,21 +73,33 @@
         ? subHelpers.applyContinuationEllipsisToWords
         : (_segs, _idx, words) => words;
 
-    const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
-    const HYDROGEN_GEMINI_MODEL = 'gemini-4-hydrogen';
+    const DEFAULT_AI_MODEL = 'glm-5.3';
+    const AUDIO_ALIGN_AI_MODEL = 'gemini-4-argon';
+    const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+    const AI_PROVIDER_IDS = ['opencode-go', 'gemini'];
+    const AI_PROVIDER_KEYS = {
+        'opencode-go': { apiKey: 'opencodeGoApiKey', model: 'opencodeGoModel', enabled: 'opencodeGoEnabled' },
+        gemini: { apiKey: 'geminiApiKey', model: 'geminiModel', enabled: 'geminiEnabled' }
+    };
+    const AI_PROVIDER_META = {
+        'opencode-go': { label: 'OpenCode Go', defaultModel: DEFAULT_AI_MODEL },
+        gemini: { label: 'Google Gemini', defaultModel: GEMINI_DEFAULT_MODEL }
+    };
     const AI_PRIORITY_BATCH_SIZE = 50;
     const AI_BACKGROUND_BATCH_SIZE = 100;
-    const AI_HYDROGEN_BACKGROUND_BATCH_SIZE = 180;
     const AI_DUB_PRIORITY_BATCH_SIZE = 14;
     const AI_DUB_BACKGROUND_BATCH_SIZE = 16;
-    const AI_DUB_HYDROGEN_BACKGROUND_BATCH_SIZE = 24;
     const AI_CONCURRENCY = 4;
-    const AI_HYDROGEN_MAX_CONCURRENCY = 3;
 
-    function normalizeGeminiModelId(raw) {
-        return String(raw || '').trim() === HYDROGEN_GEMINI_MODEL
-            ? HYDROGEN_GEMINI_MODEL
-            : DEFAULT_GEMINI_MODEL;
+    function normalizeAiModelId(raw, providerId) {
+        const pid = providerId || getActiveAiProviderId();
+        const val = String(raw || '').trim();
+        if (pid === 'gemini') {
+            if (!val || /^(?:glm-|gpt-|claude-|deepseek-|kimi-|qwen|minimax|grok-)/i.test(val)) return GEMINI_DEFAULT_MODEL;
+            return val;
+        }
+        if (!val || /^(?:gemini-|hydrogen$)/i.test(val)) return DEFAULT_AI_MODEL;
+        return val;
     }
     const AI_MAX_CACHE_ENTRIES = 15;
     const AI_PERSIST_CACHE_KEY = 'fysAiVideoCache';
@@ -139,9 +148,17 @@
         channelRules: {},
         channelProfiles: {},
         aiTranslateEnabled: false,
+        aiProviderMode: 'single',
+        aiActiveProvider: 'opencode-go',
+        aiProviderOrder: ['opencode-go', 'gemini'],
+        aiFallbackOnBilling: false,
+        opencodeGoApiKey: '',
+        opencodeGoModel: DEFAULT_AI_MODEL,
+        opencodeGoEnabled: true,
         geminiApiKey: '',
         geminiBackupKeys: [],
-        geminiModel: DEFAULT_GEMINI_MODEL,
+        geminiModel: GEMINI_DEFAULT_MODEL,
+        geminiEnabled: true,
         subtitlesVisible: true,
         posX: null,
         posY: null,
@@ -149,7 +166,111 @@
         posBottom: '70px'
     };
 
-    const settings = { ...STORAGE_DEFAULTS };
+    const settings = {
+        ...STORAGE_DEFAULTS,
+        aiProviderOrder: STORAGE_DEFAULTS.aiProviderOrder.slice(),
+        geminiBackupKeys: []
+    };
+
+    function normalizeAiProviderSettings() {
+        const nested = settings.aiProviders && typeof settings.aiProviders === 'object' ? settings.aiProviders : null;
+        if (nested) {
+            for (const pid of AI_PROVIDER_IDS) {
+                const src = nested[pid];
+                if (!src || typeof src !== 'object') continue;
+                const keys = AI_PROVIDER_KEYS[pid];
+                if (!settings[keys.apiKey] && src.apiKey) settings[keys.apiKey] = String(src.apiKey);
+                if (src.model) settings[keys.model] = String(src.model);
+                if (typeof src.enabled === 'boolean') settings[keys.enabled] = src.enabled;
+            }
+            delete settings.aiProviders;
+        }
+        for (const pid of AI_PROVIDER_IDS) {
+            const keys = AI_PROVIDER_KEYS[pid];
+            settings[keys.apiKey] = String(settings[keys.apiKey] || '').trim();
+            settings[keys.model] = normalizeAiModelId(settings[keys.model], pid);
+            settings[keys.enabled] = settings[keys.enabled] !== false;
+        }
+        if (!AI_PROVIDER_META[settings.aiActiveProvider]) {
+            settings.aiActiveProvider = settings.geminiApiKey && !settings.opencodeGoApiKey ? 'gemini' : 'opencode-go';
+        }
+        const order = [];
+        for (const id of Array.isArray(settings.aiProviderOrder) ? settings.aiProviderOrder : []) {
+            if (AI_PROVIDER_META[id] && !order.includes(id)) order.push(id);
+        }
+        for (const id of AI_PROVIDER_IDS) {
+            if (!order.includes(id)) order.push(id);
+        }
+        settings.aiProviderOrder = order;
+        settings.aiProviderMode = settings.aiProviderMode === 'multiple' ? 'multiple' : 'single';
+        settings.aiFallbackOnBilling = Boolean(settings.aiFallbackOnBilling);
+    }
+
+    function getActiveAiProviderId() {
+        return AI_PROVIDER_META[settings.aiActiveProvider] ? settings.aiActiveProvider : 'opencode-go';
+    }
+
+    function getAiProviderConfig(providerId) {
+        const pid = AI_PROVIDER_META[providerId] ? providerId : 'opencode-go';
+        const keys = AI_PROVIDER_KEYS[pid];
+        return {
+            apiKey: String(settings[keys.apiKey] || ''),
+            model: normalizeAiModelId(settings[keys.model], pid),
+            enabled: settings[keys.enabled] !== false
+        };
+    }
+
+    function getActiveAiModel() {
+        const pid = getActiveAiProviderId();
+        return normalizeAiModelId(getAiProviderConfig(pid).model, pid);
+    }
+
+    function getAiProviderLabel(providerId) {
+        const pid = AI_PROVIDER_META[providerId || getActiveAiProviderId()] ? (providerId || getActiveAiProviderId()) : 'opencode-go';
+        return AI_PROVIDER_META[pid].label;
+    }
+
+    function formatProviderText(text, providerId) {
+        return String(text || '').replace(/\{provider\}/g, getAiProviderLabel(providerId));
+    }
+
+    function buildAiProviderPatch(providerId, cfgPatch) {
+        const pid = AI_PROVIDER_META[providerId] ? providerId : 'opencode-go';
+        const keys = AI_PROVIDER_KEYS[pid];
+        const patch = {};
+        if (cfgPatch && typeof cfgPatch === 'object') {
+            if (Object.prototype.hasOwnProperty.call(cfgPatch, 'apiKey')) patch[keys.apiKey] = String(cfgPatch.apiKey || '');
+            if (Object.prototype.hasOwnProperty.call(cfgPatch, 'model')) patch[keys.model] = normalizeAiModelId(cfgPatch.model, pid);
+            if (Object.prototype.hasOwnProperty.call(cfgPatch, 'enabled')) patch[keys.enabled] = Boolean(cfgPatch.enabled);
+        }
+        return patch;
+    }
+
+    function saveAiProviderConfig(providerId, cfgPatch, extraPatch) {
+        saveSettings({ ...buildAiProviderPatch(providerId, cfgPatch), ...(extraPatch || {}) });
+    }
+
+    function getOrderedApiKeys() {
+        if (settings.aiProviderMode === 'multiple') {
+            const out = [];
+            for (const id of settings.aiProviderOrder) {
+                const cfg = getAiProviderConfig(id);
+                if (cfg.enabled && cfg.apiKey) out.push(cfg.apiKey);
+            }
+            return out;
+        }
+        const primary = String(getAiProviderConfig(getActiveAiProviderId()).apiKey || '').trim();
+        return primary ? [primary] : [];
+    }
+
+    function hasAnyAiKey() {
+        if (settings.aiProviderMode === 'multiple') return getOrderedApiKeys().length > 0;
+        return Boolean(String(getAiProviderConfig(getActiveAiProviderId()).apiKey || '').trim());
+    }
+
+    function isFatalAiErrorCode(code) {
+        return code === 'daily_limit' || code === 'invalid_key' || code === 'entitlement' || code === 'model_access' || code === 'insufficient_balance';
+    }
 
     let activeCues = [];
     let activeSegments = [];
@@ -169,7 +290,6 @@
     let activeUsingAi = false;
     let aiWaitingSec = 0;
     let activeAiRunToken = 0;
-    let suppressAutoModelRestartUntil = 0;
     let activeDualRunToken = 0;
     let activeGenerateRunToken = 0;
     let loadedVideoId = '';
@@ -332,7 +452,7 @@
             loggedLiveSegKeys.add(dedupeKey);
         }
 
-        const usedModel = String(resp.model || model || DEFAULT_GEMINI_MODEL);
+        const usedModel = String(resp.model || model || DEFAULT_AI_MODEL);
         const nowStr = new Date().toISOString().slice(11, 19);
         for (let i = 0; i < list.length; i += 1) {
             const att = list[i];
@@ -696,7 +816,7 @@
                 settings.dubVocalBgDuck = normalizeDubVocalBgDuck(settings.dubVocalBgDuck);
                 appliedDubVocalRemoval = settings.dubVocalRemoval;
                 settings.dubLiveTranslateUserSet = Boolean(settings.dubLiveTranslateUserSet);
-                settings.dubLiveTranslate = Boolean(settings.dubLiveTranslate);
+                settings.dubLiveTranslate = false;
                 appliedDubLiveTranslate = settings.dubLiveTranslate;
                 settings.dubLiveVoiceMode = normalizeDubLiveVoiceMode(settings.dubLiveVoiceMode);
                 settings.dubLiveModel = normalizeDubLiveModel(settings.dubLiveModel);
@@ -719,18 +839,8 @@
                 appliedDubVoice = settings.dubVoice;
                 settings.dubVolume = normalizeDubVolume(settings.dubVolume);
                 settings.aiTranslateEnabled = Boolean(settings.aiTranslateEnabled);
-                settings.geminiApiKey = String(settings.geminiApiKey || '');
-                settings.geminiBackupKeys = sanitizeBackupKeys(settings.geminiBackupKeys, settings.geminiApiKey);
-                settings.geminiModel = normalizeGeminiModelId(settings.geminiModel);
+                normalizeAiProviderSettings();
                 if (supportsVoiceDubbing) {
-                    const hasGeminiKeyNow = getOrderedApiKeys().length > 0;
-                    if (!supportsLocalTts || (hasGeminiKeyNow && !settings.dubLiveTranslateUserSet && !settings.dubLiveTranslate)) {
-                        settings.dubLiveTranslate = true;
-                        appliedDubLiveTranslate = true;
-                        if (hasGeminiKeyNow && !settings.dubLiveTranslateUserSet) {
-                            saveSettings({ dubLiveTranslate: true });
-                        }
-                    }
                     enforceAiOnlyDubbingState();
                 }
             }
@@ -738,28 +848,6 @@
         }).catch(() => {
             if (callback) callback();
         });
-    }
-
-    function sanitizeBackupKeys(rawList, primaryKey) {
-        const primary = String(primaryKey || '').trim();
-        const seen = new Set(primary ? [primary] : []);
-        const out = [];
-        if (Array.isArray(rawList)) {
-            for (const item of rawList) {
-                const k = String(item || '').trim();
-                if (!k || seen.has(k)) continue;
-                seen.add(k);
-                out.push(k);
-                if (out.length >= 5) break;
-            }
-        }
-        return out;
-    }
-
-    function getOrderedApiKeys() {
-        const primary = String(settings.geminiApiKey || '').trim();
-        const backups = sanitizeBackupKeys(settings.geminiBackupKeys, primary);
-        return primary ? [primary, ...backups] : backups;
     }
 
     function saveSettings(patch) {
@@ -987,8 +1075,7 @@
         return Boolean(
             !isAutoLanguageCode(settings.targetLang) &&
             isAiTranslateEffectivelyEnabled() &&
-            settings.geminiApiKey &&
-            settings.geminiApiKey.trim()
+            hasAnyAiKey()
         );
     }
 
@@ -1372,11 +1459,6 @@
         }
 
         invalidateSubtitleRenderCache(true);
-    }
-
-    function applyChannelRuleBehavior(rule) {
-        const prof = { ...getCurrentChannelProfile(), rule: normalizeChannelRule(rule) };
-        applyChannelProfileBehavior(prof, ['rule']);
     }
 
     //----------------------------------------
@@ -2358,34 +2440,22 @@
             id: 'fysAiModelLite',
             className: 'fys-ai-model-btn active',
             type: 'button',
-            'data-ai-model': DEFAULT_GEMINI_MODEL,
+            'data-ai-model': DEFAULT_AI_MODEL,
             'aria-pressed': 'true'
         }, [
-            el('span', { id: 'fysAiModelLiteName', className: 'fys-choice-title', textContent: '3.5 Flash-Lite' }),
-            el('span', { id: 'fysAiModelLiteSub', className: 'fys-choice-sub', textContent: 'Hızlı · Yüksek kota' })
+            el('span', { id: 'fysAiModelLiteName', className: 'fys-choice-title', textContent: 'GLM-5.3' }),
+            el('span', { id: 'fysAiModelLiteSub', className: 'fys-choice-sub', textContent: 'AI' })
         ]);
-        const aiModelHydrogenBtn = el('button', {
-            id: 'fysAiModelHydrogen',
-            className: 'fys-ai-model-btn',
-            type: 'button',
-            'data-ai-model': HYDROGEN_GEMINI_MODEL,
-            'aria-pressed': 'false'
-        }, [
-            el('span', { id: 'fysAiModelHydrogenName', className: 'fys-choice-title', textContent: 'Gemini 4 Hydrogen' }),
-            el('span', { id: 'fysAiModelHydrogenSub', className: 'fys-choice-sub', textContent: 'Yüksek kalite' })
-        ]);
-        [aiModelLiteBtn, aiModelHydrogenBtn].forEach((btn) => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                handleInPlayerAiModelSelect(btn.getAttribute('data-ai-model'));
-            });
+        aiModelLiteBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            handleInPlayerAiModelSelect(aiModelLiteBtn.getAttribute('data-ai-model'));
         });
         const aiModelBar = el('div', {
             id: 'fysAiModelBar',
             className: 'fys-ai-model-bar',
             role: 'radiogroup',
             hidden: true
-        }, [aiModelLiteBtn, aiModelHydrogenBtn]);
+        }, [aiModelLiteBtn]);
 
         // Categorized Card 1: Language & Display
         const catLangCard = el('div', { className: 'fys-cat-card' }, [
@@ -2522,7 +2592,7 @@
         ]);
 
         const chPrefsChildren = [
-            buildTriPrefRow('fysChPrefAiRow', 'Gemini AI Çeviri', 'fysChAi', 'aiTranslate', ['Genel', 'Açık', 'Kapalı'])
+            buildTriPrefRow('fysChPrefAiRow', 'AI Çeviri', 'fysChAi', 'aiTranslate', ['Genel', 'Açık', 'Kapalı'])
         ];
         if (supportsVoiceDubbing) {
             chPrefsChildren.push(
@@ -3168,11 +3238,12 @@
             badgeId: 'fysDubAccAiBadge',
             bodyId: 'fysDubAccAiBody',
             title: 'YAPAY ZEKA DUBLAJ',
-            desc: 'Gemini ile ilgili ayarlar',
-            badge: settings.dubLiveTranslate ? 'Aktif' : 'Kapalı',
+            desc: 'AI sağlayıcı ayarları',
+            badge: 'Kapalı',
             children: [dubLiveTranslateBtn, dubLiveOptionsWrap],
             onToggle: () => { dubAccAiOpen = !dubAccAiOpen; }
         });
+        dubAccAiCard.hidden = true;
 
         const dubAccLocalCard = buildAccSection({
             cardId: 'fysDubAccLocalCard',
@@ -3188,8 +3259,8 @@
                 el('div', {
                     id: 'fysDubLocalStandbyHint',
                     className: 'fys-dub-local-note',
-                    hidden: !settings.dubLiveTranslate,
-                    textContent: 'Gemini Live aktifken bu bölüm beklemede kalır'
+                    hidden: true,
+                    textContent: ''
                 }),
                 dubSpeakerCard,
                 dubVoicesCard
@@ -3564,7 +3635,7 @@
         const aiLabel = document.getElementById('fysAiLabel');
         const aiOptional = document.getElementById('fysAiOptional');
         const aiHint = document.getElementById('fysAiHint');
-        const hasAiKey = Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
+        const hasAiKey = Boolean(hasAnyAiKey());
         const aiActive = Boolean(!isAuto && isAiTranslateEffectivelyEnabled() && hasAiKey);
         if (aiBtn) {
             aiBtn.disabled = isAuto;
@@ -3579,16 +3650,14 @@
             aiBtn.setAttribute('aria-checked', String(aiActive));
             aiBtn.title = isAuto
                 ? ui.aiDisabledByOrigHint
-                : (!hasAiKey ? ui.aiHintNeedKey : ui.aiTitle);
+                : (!hasAiKey ? formatProviderText(ui.aiHintNeedKey) : ui.aiTitle);
         }
         if (aiLabel) aiLabel.textContent = ui.aiTitle;
         if (aiOptional) aiOptional.textContent = ui.aiOptionalTag;
-        const activeGeminiModel = normalizeGeminiModelId(settings.geminiModel);
-        const isHydroModel = activeGeminiModel === HYDROGEN_GEMINI_MODEL;
         if (aiHint) {
             if (isAuto) aiHint.textContent = ui.aiDisabledByOrigHint;
-            else if (!hasAiKey) aiHint.textContent = ui.aiGetFreeCta;
-            else if (aiActive) aiHint.textContent = isHydroModel ? ui.aiModelActiveNote : ui.aiHintActive;
+            else if (!hasAiKey) aiHint.textContent = formatProviderText(ui.aiGetFreeCta);
+            else if (aiActive) aiHint.textContent = ui.aiHintActive;
             else aiHint.textContent = ui.aiHintYoutube;
         }
         const catLangLbl = document.getElementById('fysCatLangLabel');
@@ -3602,24 +3671,16 @@
         if (aiModelBar) {
             aiModelBar.hidden = true;
             const liteBtn = document.getElementById('fysAiModelLite');
-            const hydroBtn = document.getElementById('fysAiModelHydrogen');
             const liteNameEl = document.getElementById('fysAiModelLiteName');
             const liteSubEl = document.getElementById('fysAiModelLiteSub');
-            const hydroNameEl = document.getElementById('fysAiModelHydrogenName');
-            const hydroSubEl = document.getElementById('fysAiModelHydrogenSub');
             if (liteBtn) {
-                if (liteNameEl) liteNameEl.textContent = ui.aiModelLiteShort;
-                if (liteSubEl) liteSubEl.textContent = ui.aiModelLiteMeta;
-                liteBtn.title = ui.aiModelLiteTip || ui.aiModelLiteMeta;
-                liteBtn.classList.toggle('active', !isHydroModel);
-                liteBtn.setAttribute('aria-pressed', String(!isHydroModel));
-            }
-            if (hydroBtn) {
-                if (hydroNameEl) hydroNameEl.textContent = ui.aiModelHydrogenShort;
-                if (hydroSubEl) hydroSubEl.textContent = ui.aiModelHydrogenMeta;
-                hydroBtn.title = ui.aiModelHydrogenTip || ui.aiModelHydrogenMeta;
-                hydroBtn.classList.toggle('active', isHydroModel);
-                hydroBtn.setAttribute('aria-pressed', String(isHydroModel));
+                const activeModelNow = getActiveAiModel();
+                if (liteNameEl) liteNameEl.textContent = activeModelNow;
+                if (liteSubEl) liteSubEl.textContent = getAiProviderLabel();
+                liteBtn.dataset.aiModel = activeModelNow;
+                liteBtn.title = getAiProviderLabel() + ' · ' + activeModelNow;
+                liteBtn.classList.add('active');
+                liteBtn.setAttribute('aria-pressed', 'true');
             }
         }
 
@@ -4665,13 +4726,6 @@
         }
     }
 
-    function setPerformanceMode(enabled) {
-        const nextVal = Boolean(enabled);
-        saveSettings({ dubPerformanceMode: nextVal });
-        applyPerformanceModeChange(nextVal);
-        updateUI();
-    }
-
     function resetDubbingForTargetLangChange() {
         if (!supportsVoiceDubbing) return;
         const vid = document.querySelector('video');
@@ -4744,7 +4798,7 @@
             updateUI();
             return;
         }
-        const hasKey = Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
+        const hasKey = Boolean(hasAnyAiKey());
         if (!hasKey) {
             openQuickApiKeyModal({
                 onSaved: () => {
@@ -4762,11 +4816,11 @@
 
     function handleInPlayerAiModelSelect(rawModel) {
         if (isAutoLanguageCode(settings.targetLang)) return;
-        const hasKey = Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
+        const hasKey = Boolean(hasAnyAiKey());
         if (!hasKey) return;
-        const nextModel = normalizeGeminiModelId(rawModel);
-        if (normalizeGeminiModelId(settings.geminiModel) === nextModel) return;
-        saveSettings({ geminiModel: nextModel });
+        const nextModel = normalizeAiModelId(rawModel);
+        if (getActiveAiModel() === nextModel) return;
+        saveAiProviderConfig(getActiveAiProviderId(), { model: nextModel });
         handleAiSettingChanged();
     }
 
@@ -4921,7 +4975,7 @@
             : '';
         const subtitleSrcKind = `orj=${lastSourceLang || '-'} (ses=${lastVideoAudioLang || '-'})`;
         const trSourceMethod = activeUsingAi
-            ? `Gemini AI (${normalizeGeminiModelId(settings.geminiModel)})`
+            ? `${getAiProviderLabel()} (${getActiveAiModel()})`
             : (lastIsTranslated ? 'YouTube Oto-Ceviri (tlang=)' : 'Videonun Kendi Dili');
         const dualMismatchSamples = [];
         if (settings.dualEnabled && hasDualTracks && dualCues.length > 0) {
@@ -4951,7 +5005,7 @@
             `Cift Dil      : ${settings.dualEnabled ? `ACIK (${getEffectivePrimaryLang()}+${dualLangEff}, hasDual=${hasDualTracks}, dualCues=${dualCues.length}, sec=${dualSecondaryTexts.length})` : 'KAPALI'}`,
             `Canli Dublaj  : ${settings.dubLiveTranslate ? 'ACIK' : 'KAPALI'} | Model=${liveModelNow} | Betik=${liveScriptNow} | Ses=${liveVoiceNow} | KonusmaciMod=${liveSpeakerCountNow} | Cinsiyet=${normalizeDubGenderMode(settings.dubGenderMode)}`,
             `Live Segment  : effectiveCues=${(liveEffectiveCues && liveEffectiveCues.length) || activeCues.length} | liveSegments=${liveSegments.length} | kilitliTekSes=${liveSingleLockedVoice || 'yok'}`,
-            `AI Ceviri     : ${activeUsingAi ? `AKTIF (${normalizeGeminiModelId(settings.geminiModel)})` : 'KAPALI (YouTube cevirisi)'}`,
+            `AI Ceviri     : ${activeUsingAi ? `AKTIF (${getAiProviderLabel()}: ${getActiveAiModel()})` : 'KAPALI (YouTube cevirisi)'}`,
             `AI Kadro      : ${activeSpeakerRoster || '(belirtilmedi)'}`,
             `AI Etiketleri : ${tagged}/${activeCues.length} etiketli (${tagSummary}) | belirsiz=${Math.max(0, activeCues.length - tagged)}`,
             `AI->StudyoMap : ${aiTagVoicePairs.join(', ') || 'yok'}`,
@@ -5321,8 +5375,13 @@
         try {
             const cs = getComputedStyle(ccBtn);
             if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+            const playerEl = ccBtn.closest && ccBtn.closest('#movie_player, .html5-video-player');
+            const controlsAutoHidden = Boolean(playerEl && (
+                playerEl.classList.contains('ytp-autohide')
+                || playerEl.classList.contains('ytp-autohide-active')
+            ));
             const op = parseFloat(cs.opacity);
-            if (Number.isFinite(op) && op < 0.55) return true;
+            if (!controlsAutoHidden && Number.isFinite(op) && op < 0.55) return true;
         } catch (e) { }
         const tip = [
             ccBtn.getAttribute('data-title-no-tooltip'),
@@ -5775,6 +5834,17 @@
         let weToggledNativeCc = false;
         let capturedUrl = '';
 
+        const diagCaptureReturn = (branch, error) => {
+            try {
+                const ccD = getNativeYouTubeCCButton();
+                const plD = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                const csD = ccD ? getComputedStyle(ccD) : null;
+                const tipD = ccD ? [ccD.getAttribute('data-title-no-tooltip'), ccD.getAttribute('tooltip-title'), ccD.getAttribute('title'), ccD.getAttribute('aria-label')].filter(Boolean).join('/').slice(0, 80) : '';
+                diagnostics.record('captions', `capture branch=${branch} err=${error} page=${getPageCaptionPresence(videoId)} cc=${ccD ? (ccD.getAttribute('aria-pressed') || '?') + '/' + (ccD.getAttribute('aria-disabled') || '-') : 'none'} op=${csD ? csD.opacity : '?'} vis=${csD ? csD.visibility : '?'} auto=${plD ? plD.classList.contains('ytp-autohide') : '?'} tip="${tipD}"`);
+            } catch (_e) { }
+            return { error };
+        };
+
         const maybeNotifyWarmup = () => {
             if (!warmupNotified && Date.now() - startMs >= 850 && typeof onWarmupWaiting === 'function') {
                 warmupNotified = true;
@@ -5784,8 +5854,8 @@
 
         try {
             while (true) {
-                if (isYouTubeAdPlaying()) return { error: 'ad_playing' };
-                if (videoId && getCurrentVideoId() !== videoId) return { error: 'navigated' };
+                if (isYouTubeAdPlaying()) return diagCaptureReturn('ad_playing', 'ad_playing');
+                if (videoId && getCurrentVideoId() !== videoId) return diagCaptureReturn('navigated', 'navigated');
 
                 const capturedNow = getObservedOrPerformanceTimedTextUrl(videoId);
                 if (capturedNow) {
@@ -5803,10 +5873,12 @@
                         await sleepMs(250);
                         continue;
                     }
-                    return { error: 'no_button' };
+                    return diagCaptureReturn('no_button', 'no_button');
                 }
 
-                if (isYouTubeCaptionsUnavailable(ccBtn)) {
+                const buttonUnavailable = isYouTubeCaptionsUnavailable(ccBtn);
+                const trustPlayerTracks = buttonUnavailable && pageCaptionState === 'present';
+                if (buttonUnavailable && !trustPlayerTracks) {
                     // Only fast-fail as 'no_captions' when BOTH button is dimmed/unavailable AND page confirms absent (or warmup ended)
                     if (pageCaptionState !== 'absent' && now < warmupDeadline) {
                         maybeNotifyWarmup();
@@ -5817,7 +5889,7 @@
                         capturedUrl = saveCapturedTimedTextUrl(videoId, cachedResourceUrl) || '';
                         if (capturedUrl) return capturedUrl;
                     }
-                    return { error: pageCaptionState === 'present' ? 'captions_warming' : 'no_captions' };
+                    return diagCaptureReturn('unavailable_warm', pageCaptionState === 'present' ? 'captions_warming' : 'no_captions');
                 }
 
                 const isPressed = ccBtn.getAttribute('aria-pressed') === 'true';
@@ -5841,7 +5913,7 @@
                         550,
                         () => ccBtn.getAttribute('aria-pressed') === 'true'
                     );
-                    if (pressWait.status === 'abort') return { error: pressWait.error };
+                    if (pressWait.status === 'abort') return diagCaptureReturn('press_abort', pressWait.error);
                     if (pressWait.status === 'found') {
                         capturedUrl = saveCapturedTimedTextUrl(videoId, pressWait.url) || '';
                         if (capturedUrl) return capturedUrl;
@@ -5857,13 +5929,13 @@
                             capturedUrl = saveCapturedTimedTextUrl(videoId, cachedResourceUrl) || '';
                             if (capturedUrl) return capturedUrl;
                         }
-                        return { error: 'captions_warming' };
+                        return diagCaptureReturn('not_pressed', 'captions_warming');
                     }
                 } else if (!didCycleActiveOnce) {
                     didCycleActiveOnce = true;
                     if (!forceCapture) {
                         const passiveWait = await pollForTimedTextOrAbort(videoId, 220);
-                        if (passiveWait.status === 'abort') return { error: passiveWait.error };
+                        if (passiveWait.status === 'abort') return diagCaptureReturn('passive_abort', passiveWait.error);
                         if (passiveWait.status === 'found') {
                             capturedUrl = saveCapturedTimedTextUrl(videoId, passiveWait.url) || '';
                             if (capturedUrl) return capturedUrl;
@@ -5876,8 +5948,8 @@
                     }
                     clickNativeYouTubeCCButton(ccBtn);
                     await sleepMs(220);
-                    if (isYouTubeAdPlaying()) return { error: 'ad_playing' };
-                    if (videoId && getCurrentVideoId() !== videoId) return { error: 'navigated' };
+                    if (isYouTubeAdPlaying()) return diagCaptureReturn('cycle_ad', 'ad_playing');
+                    if (videoId && getCurrentVideoId() !== videoId) return diagCaptureReturn('cycle_nav', 'navigated');
                     const midWait = getObservedOrPerformanceTimedTextUrl(videoId);
                     if (midWait) {
                         capturedUrl = saveCapturedTimedTextUrl(videoId, midWait) || '';
@@ -5893,7 +5965,7 @@
                 if (remainingListen > 0) {
                     maybeNotifyWarmup();
                     const netWait = await pollForTimedTextOrAbort(videoId, Math.min(800, remainingListen));
-                    if (netWait.status === 'abort') return { error: netWait.error };
+                    if (netWait.status === 'abort') return diagCaptureReturn('net_abort', netWait.error);
                     if (netWait.status === 'found') {
                         capturedUrl = saveCapturedTimedTextUrl(videoId, netWait.url) || '';
                         if (capturedUrl) return capturedUrl;
@@ -5908,11 +5980,11 @@
                     if (capturedUrl) return capturedUrl;
                 }
                 const finalCaptionState = getCurrentCaptionState();
-                if (isYouTubeCaptionsUnavailable(ccBtn)) {
-                    return { error: finalCaptionState === 'present' ? 'captions_warming' : 'no_captions' };
+                if (isYouTubeCaptionsUnavailable(ccBtn) && finalCaptionState !== 'present') {
+                    return diagCaptureReturn('final_unavailable', 'no_captions');
                 }
                 // Button is enabled/bright, so captions exist on this video — never falsely claim 'no_captions'
-                return { error: ccBtn.getAttribute('aria-pressed') !== 'true' ? 'captions_warming' : 'no_network' };
+                return diagCaptureReturn('final', ccBtn.getAttribute('aria-pressed') !== 'true' ? 'captions_warming' : 'no_network');
             }
         } finally {
             const btnNow = getNativeYouTubeCCButton();
@@ -6433,7 +6505,7 @@
         if (lastRawJson3 && loadedLang === settings.targetLang) {
             rebuildActiveSubtitlesFromCache();
             turnOffNativeYouTubeCC();
-            if (showNotice) showStatusBanner(`⚠️ ${ui.aiStatusFallback}`, 3500);
+            if (showNotice) showStatusBanner(`⚠️ ${formatProviderText(ui.aiStatusFallback)}`, 3500);
             updateUI();
             return;
         }
@@ -6471,7 +6543,7 @@
                 syncLockedSecondaryTexts();
             }
             turnOffNativeYouTubeCC();
-            if (showNotice) showStatusBanner(`⚠️ ${ui.aiStatusFallback}`, 3500);
+            if (showNotice) showStatusBanner(`⚠️ ${formatProviderText(ui.aiStatusFallback)}`, 3500);
             updateUI();
         } catch (e) {
             console.error('[Fix YouTube Subtitles] Fallback failed:', e);
@@ -6487,27 +6559,27 @@
             : resolveLanguageCode(targetLang, DEFAULT_PRIMARY_LANG));
         const langMeta = getLanguageMeta(concreteTargetLang);
         const targetProfile = getLangProfile(concreteTargetLang);
-        let activeGeminiModel = normalizeGeminiModelId(settings.geminiModel);
-        let isHydrogenModel = activeGeminiModel === HYDROGEN_GEMINI_MODEL;
-        let cacheKey = `${videoId}|${concreteTargetLang}|${stripSoundTags ? '1' : '0'}${isHydrogenModel ? '|h4' : ''}`;
+        let activeGeminiModel = getActiveAiModel();
+        let activeGeminiProvider = getActiveAiProviderId();
+        let cacheKey = `${videoId}|${concreteTargetLang}|${stripSoundTags ? '1' : '0'}|${activeGeminiProvider}|${activeGeminiModel}`;
 
         const applyAutoModelFallbackIfNeeded = (resp) => {
-            if (!resp || !resp.ok || resp.fallbackFromModel !== HYDROGEN_GEMINI_MODEL || resp.model !== DEFAULT_GEMINI_MODEL) {
+            if (!resp || !resp.ok || !resp.model || (!resp.fallbackFromModel && !resp.fallbackFromProvider)) {
                 return;
             }
-            activeGeminiModel = DEFAULT_GEMINI_MODEL;
-            isHydrogenModel = false;
-            cacheKey = `${videoId}|${concreteTargetLang}|${stripSoundTags ? '1' : '0'}`;
+            const prevProvider = activeGeminiProvider;
+            activeGeminiModel = resp.model;
+            if (resp.providerId) activeGeminiProvider = resp.providerId;
+            cacheKey = `${videoId}|${concreteTargetLang}|${stripSoundTags ? '1' : '0'}|${activeGeminiProvider}|${activeGeminiModel}`;
             const reasonShort = resp.fallbackReasonLabel
-                || (resp.fallbackStatus > 0 ? `HTTP ${resp.fallbackStatus}` : (resp.fallbackReason || '503'));
-            const noticeMsg = (ui.aiHydrogenAutoFallback || 'Gemini 4 Hydrogen unavailable ({reason}) — switched to 3.5 Flash-Lite')
-                .replace('{reason}', reasonShort);
-            if (normalizeGeminiModelId(settings.geminiModel) !== DEFAULT_GEMINI_MODEL) {
-                suppressAutoModelRestartUntil = Date.now() + 2500;
-                settings.geminiModel = DEFAULT_GEMINI_MODEL;
-                saveSettings({ geminiModel: DEFAULT_GEMINI_MODEL });
+                || (resp.fallbackStatus > 0 ? `HTTP ${resp.fallbackStatus}` : (resp.fallbackReason || resp.fallbackFromProvider || 'fallback'));
+            const noticeMsg = (ui.aiModelAutoFallback || 'Model unavailable ({reason}) — switched to {model}')
+                .replace('{reason}', reasonShort)
+                .replace('{model}', activeGeminiProvider + ' / ' + activeGeminiModel);
+            if (getActiveAiProviderId() === activeGeminiProvider && getActiveAiModel() !== activeGeminiModel) {
+                saveAiProviderConfig(activeGeminiProvider, { model: activeGeminiModel });
             }
-            diagnostics.record('gemini', `Auto-fallback: gemini-4-hydrogen (${reasonShort}) -> gemini-3.5-flash-lite`);
+            diagnostics.record(activeGeminiProvider, `Auto-fallback: ${resp.fallbackFromProvider || prevProvider}/${resp.fallbackFromModel || resp.model} (${reasonShort}) -> ${activeGeminiProvider}/${activeGeminiModel}`);
             showStatusBanner(`⚡ ${noticeMsg}`, 4800);
             updateUI();
         };
@@ -6557,13 +6629,13 @@
             loadedLang = targetLang;
             loadedResolvedLang = concreteTargetLang;
             turnOffNativeYouTubeCC();
-            showMiniControlNotice(ui.aiStatusLoaded, true, langMeta.short);
+            showMiniControlNotice(formatProviderText(ui.aiStatusLoaded), true, langMeta.short);
             updateUI();
             return true;
         }
 
         isGenerating = true;
-        showStatusBanner(ui.aiStatusTranslating, 0, false, { isGemini: true });
+        showStatusBanner(formatProviderText(ui.aiStatusTranslating), 0, false, { isGemini: true });
         updateUI();
 
         const videoTitle = getVideoTitleText();
@@ -6593,8 +6665,8 @@
             return {
                 prioBatchSize: tightNow ? AI_DUB_PRIORITY_BATCH_SIZE : AI_PRIORITY_BATCH_SIZE,
                 bgBatchSize: tightNow
-                    ? (isHydrogenModel ? AI_DUB_HYDROGEN_BACKGROUND_BATCH_SIZE : AI_DUB_BACKGROUND_BATCH_SIZE)
-                    : (isHydrogenModel ? AI_HYDROGEN_BACKGROUND_BATCH_SIZE : AI_BACKGROUND_BATCH_SIZE)
+                    ? AI_DUB_BACKGROUND_BATCH_SIZE
+                    : AI_BACKGROUND_BATCH_SIZE
             };
         };
         const { prioBatchSize, bgBatchSize } = getLiveBatchSizes();
@@ -6686,6 +6758,7 @@
                 `model=${activeGeminiModel} tip=${batchLabel} adet=${slice.length} id=[${firstCueObjB ? firstCueObjB.index : '?'}..${lastCueObjB ? lastCueObjB.index : '?'}] zaman=[${firstCueObjB && Number.isFinite(firstCueObjB.start) ? firstCueObjB.start.toFixed(2) : '?'}..${lastCueObjB && Number.isFinite(lastCueObjB.end) ? lastCueObjB.end.toFixed(2) : '?'}] speakerTags=${includeSpeakerTagsNow} dubMode=${dubbingModeNow} rosterReq=${Boolean(includeSpeakerTagsNow && requestRosterFlag && !sharedSpeakerRoster)}`
             );
             return sendGeminiBatchMessage({
+                provider: activeGeminiProvider,
                 apiKey: orderedKeys[0] || '',
                 apiKeys: orderedKeys,
                 model: activeGeminiModel,
@@ -6802,8 +6875,7 @@
             session.workersRunning = true;
             aiBackgroundRunToken = runToken;
             activePaceOwner = -1;
-            const orderedKeyCount = Math.max(1, getOrderedApiKeys().length);
-            const maxConcurrency = isHydrogenModel ? Math.min(orderedKeyCount, AI_HYDROGEN_MAX_CONCURRENCY) : AI_CONCURRENCY;
+            const maxConcurrency = AI_CONCURRENCY;
             const workerCount = Math.min(maxConcurrency, Math.max(1, session.remainingQueue.length));
 
             const worker = async (workerIdx) => {
@@ -6999,7 +7071,7 @@
                         }
                     }
 
-                    if (resp.code === 'daily_limit' || resp.code === 'invalid_key') {
+                    if (isFatalAiErrorCode(resp.code)) {
                         session.fatalStop = true;
                         session.cooldownUntilMs = Date.now() + 600000;
                         session.remainingQueue.length = 0;
@@ -7109,7 +7181,7 @@
                     ? subHelpers.needsAiWindowFetchAtTime(sourceCues, translatedMap, null, session.failedCueIds, safeSec, { prefetchMarginSec: 15, behindTriggerSec: 2 })
                     : true;
                 if (cueAtPlayheadUntranslated) {
-                    showMiniControlNotice(`✨ ${formatClockBrief(safeSec)} · ${ui.aiStatusTranslating}`, false, langMeta.short, 2400);
+                    showMiniControlNotice(`✨ ${formatClockBrief(safeSec)} · ${formatProviderText(ui.aiStatusTranslating)}`, false, langMeta.short, 2400);
                 }
             } else {
                 for (let b = 0; b < newBatches.length; b += 1) {
@@ -7135,7 +7207,7 @@
             turnOffNativeYouTubeCC();
             const isAllCached = translatedMap.size >= sourceCues.length;
             rememberAiCache(cacheKey, { map: translatedMap, speakerTags: speakerTagMap, spokenTexts: spokenTextMap, speakerRoster: sharedSpeakerRoster, complete: isAllCached }, true);
-            showMiniControlNotice(ui.aiStatusLoaded, true, langMeta.short);
+            showMiniControlNotice(formatProviderText(ui.aiStatusLoaded), true, langMeta.short);
             updateUI();
             return true;
         }
@@ -7222,7 +7294,7 @@
             diagnostics.record('gemini', `Priority FAILED (${prioResp.code || 'err'}): ${prioResp.message || ''}`);
             isGenerating = false;
             aiWaitingSec = 0;
-            const failMsg = prioResp.code === 'daily_limit' ? ui.aiStatusDailyLimit : ui.aiStatusFallback;
+            const failMsg = (isFatalAiErrorCode(prioResp.code) && prioResp.message) ? prioResp.message : formatProviderText(prioResp.code === 'daily_limit' ? ui.aiStatusDailyLimit : ui.aiStatusFallback);
             if (allowFallbackFetch && !temporaryFallbackShown) {
                 await fallbackToYouTubeTranslation(videoId, runToken, false);
             }
@@ -7273,7 +7345,7 @@
         applyTranslatedMapToActiveState(sourceCues, sourceSegments, translatedMap, targetProfile, speakerTagMap, spokenTextMap, videoId);
         turnOffNativeYouTubeCC();
         isGenerating = false;
-        showMiniControlNotice(ui.aiStatusLoaded, true, langMeta.short);
+        showMiniControlNotice(formatProviderText(ui.aiStatusLoaded), true, langMeta.short);
         updateUI();
 
         const initialTail = pendingBatches.slice(1);
@@ -7321,7 +7393,7 @@
         isGenerating = true;
         saveSettings({ subtitlesVisible: true });
         if (isAiModeReady()) {
-            showStatusBanner(ui.aiStatusTranslating, 0, false, { isGemini: true });
+            showStatusBanner(formatProviderText(ui.aiStatusTranslating), 0, false, { isGemini: true });
         } else {
             showStatusBanner(`⏳ ${ui.statusFetching}`);
         }
@@ -7337,6 +7409,11 @@
             if (typeof timedTextResult !== 'string') {
                 const errKey = timedTextResult && timedTextResult.error;
                 if (errKey === 'navigated') return;
+                try {
+                    const ccNow = getNativeYouTubeCCButton();
+                    const plNow = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                    diagnostics.record('captions', `error=${errKey} video=${startVideoId} page=${getPageCaptionPresence(startVideoId)} cc=${ccNow ? (ccNow.getAttribute('aria-pressed') || '?') + '/' + (ccNow.getAttribute('aria-disabled') || '-') : 'none'} autohide=${plNow ? plNow.classList.contains('ytp-autohide') : '?'}`);
+                } catch (_e) { }
                 const msg = errKey === 'ad_playing'
                     ? ui.statusAdPlaying
                     : (errKey === 'captions_warming'
@@ -8161,10 +8238,6 @@
         if (settings.dubVocalRemoval) {
             settings.dubVocalRemoval = false;
             appliedDubVocalRemoval = false;
-        }
-        if (!settings.dubLiveTranslate) {
-            settings.dubLiveTranslate = true;
-            appliedDubLiveTranslate = true;
         }
     }
     if (supportsVoiceDubbing && typeof sendDubMessage === 'function') {
@@ -9639,13 +9712,6 @@
             fallbackVoiceName: studioVoice,
             speakerLabel
         };
-    }
-
-    function getLiveApiVoiceName() {
-        const mode = normalizeDubLiveVoiceMode(settings.dubLiveVoiceMode);
-        if (mode === 'charon') return 'Charon';
-        if (mode === 'aoede') return 'Aoede';
-        return '';
     }
 
     function getActiveLiveSegKeyPrefix() {
@@ -11133,7 +11199,7 @@
         settings.dubLiveTranslateUserSet = true;
         saveSettings({ dubLiveTranslate: nextVal, dubLiveTranslateUserSet: true });
         applyDubLiveTranslateToggle(nextVal, true);
-        if (nextVal && !(settings.geminiApiKey && settings.geminiApiKey.trim())) {
+        if (nextVal && !(hasAnyAiKey())) {
             openQuickApiKeyModal({
                 onSaved: () => {
                     liveTranslateStatusText = `Hazır · ${getOrderedApiKeys().length} anahtar havuzu`;
@@ -11215,34 +11281,6 @@
                     ? 'Akıllı Çoklu Stüdyo'
                     : (nextMode === 'charon' ? 'Sabit Erkek (Charon)' : 'Sabit Kadın (Aoede)');
                 showMiniControlNotice(`Live Ses: ${modeTitle}`, false, 'LIVE', 2800);
-            }
-        }
-        updateUI();
-    }
-
-    function applyDubLiveModel(_nextModelRaw, showNotice) {
-        if (!supportsVoiceDubbing) return;
-        const nextModel = 'gemini-4-live';
-        const changed = settings.dubLiveModel !== nextModel;
-        settings.dubLiveModel = nextModel;
-        if (changed) {
-            saveSettings({ dubLiveModel: nextModel });
-            if (settings.dubLiveTranslate && settings.voiceDubEnabled) {
-                const vid = document.querySelector('video');
-                liveWarmupBypassed = false;
-                liveSeekAnchorSec = vid ? (vid.currentTime || 0) : -1;
-                rebuildMergedLiveSubtitleCues();
-                invalidateSubtitleRenderCache(false);
-                const stopP = stopVoiceDubbing(vid, { abortPrefetches: true, clearCache: false });
-                const restartEpoch = liveTranslateRunEpoch;
-                Promise.resolve(stopP).finally(() => {
-                    if (restartEpoch !== liveTranslateRunEpoch || !settings.dubLiveTranslate || !settings.voiceDubEnabled) return;
-                    const curVid = document.querySelector('video') || vid;
-                    scheduleLiveTranslateLookahead(curVid, curVid ? curVid.currentTime : 0);
-                });
-            }
-            if (showNotice) {
-                showMiniControlNotice(`Live Model: ${getDubLiveModelLabel(nextModel)}`, false, 'LIVE', 2200);
             }
         }
         updateUI();
@@ -13053,7 +13091,7 @@
     }
 
     function needsGeminiKeyForDub() {
-        const hasKey = Boolean(settings.geminiApiKey && settings.geminiApiKey.trim());
+        const hasKey = Boolean(hasAnyAiKey());
         if (hasKey) return false;
         return !supportsLocalTts || Boolean(settings.dubLiveTranslate);
     }
@@ -13093,7 +13131,7 @@
         const keyInput = el('input', {
             type: 'text',
             className: 'fys-qapi-input',
-            placeholder: ui.aiKeyPlaceholder || 'AIza... anahtarını yapıştır',
+            placeholder: (getActiveAiProviderId() === 'gemini' ? (ui.aiKeyPlaceholderGemini || 'AIza...') : (ui.aiKeyPlaceholder || 'oc_sk_...')),
             autocomplete: 'off',
             spellcheck: 'false'
         });
@@ -13138,7 +13176,8 @@
                 testResp = await compat.runtimeSendMessage({
                     type: 'GEMINI_TEST_KEY',
                     apiKey: val,
-                    model: 'gemini-3.5-flash-lite'
+                    provider: getActiveAiProviderId(),
+                    model: getActiveAiModel()
                 });
             } catch (_e) {
                 testResp = null;
@@ -13148,30 +13187,29 @@
             saveBtn.textContent = origSaveLabel;
 
             if (!testResp || !testResp.ok) {
-                errEl.textContent = (testResp && testResp.error) || ui.aiKeyInvalid || 'API anahtarı doğrulanamadı.';
+                errEl.textContent = (testResp && testResp.message) || (testResp && testResp.error) || ui.aiKeyInvalid || 'API anahtarı doğrulanamadı.';
                 errEl.hidden = false;
                 keyInput.focus();
                 return;
             }
 
-            saveSettings({
-                geminiApiKey: val,
-                aiTranslateEnabled: true,
-                dubLiveTranslate: true
-            });
+            saveAiProviderConfig(getActiveAiProviderId(), { apiKey: val, model: getActiveAiModel() }, { aiTranslateEnabled: true });
             closeModal();
             if (onSaved) onSaved();
         });
 
+        const qpProviderId = getActiveAiProviderId();
+        const qpLabel = getAiProviderLabel(qpProviderId);
+        const qpIsGemini = qpProviderId === 'gemini';
         const studioBtn = el('button', {
             type: 'button',
             className: 'fys-qapi-studio-btn',
-            textContent: ui.aiOpenStudioBtn || 'Google AI Studio Aç ↗'
+            textContent: qpIsGemini ? (ui.aiOpenGeminiBtn || 'Google AI Studio Aç ↗') : (ui.aiOpenStudioBtn || 'OpenCode Console Aç ↗')
         });
         studioBtn.addEventListener('click', (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
-            window.open('https://aistudio.google.com/apikey', '_blank', 'noopener,noreferrer');
+            window.open(qpIsGemini ? 'https://aistudio.google.com/apikey' : 'https://opencode.ai/console', '_blank', 'noopener,noreferrer');
         });
 
         const modal = el('div', {
@@ -13182,8 +13220,8 @@
             el('div', { className: 'fys-qapi-head' }, [
                 el('div', { className: 'fys-qapi-title-wrap' }, [
                     buildSparkSvg(16),
-                    el('span', { className: 'fys-qapi-title', textContent: 'Gemini API' }),
-                    el('span', { className: 'fys-qapi-pill', textContent: ui.aiFreeTag || 'Ücretsiz' })
+                    el('span', { className: 'fys-qapi-title', textContent: qpLabel }),
+                    el('span', { className: 'fys-qapi-pill', textContent: qpLabel })
                 ]),
                 closeBtn
             ]),
@@ -13192,7 +13230,7 @@
                     el('span', { className: 'fys-qapi-dot fys-qapi-dot--blue', 'aria-hidden': 'true' }),
                     el('span', {}, [
                         el('strong', { textContent: ui.aiStep1Title || 'Giriş yap' }),
-                        document.createTextNode(` · ${ui.aiStep1Sub || 'Gmail ile'}`)
+                        document.createTextNode(` · ${qpIsGemini ? (ui.aiStep1SubGemini || 'Google AI Studio') : (ui.aiStep1Sub || 'OpenCode Console')}`)
                     ]),
                     studioBtn
                 ]),
@@ -13969,9 +14007,8 @@
         if (!needsLiveAudioSubtitleAlign() || !mseTimeline || !Array.isArray(activeCues) || activeCues.length === 0) {
             return false;
         }
-        const userGeminiModel = normalizeGeminiModelId(settings.geminiModel);
-        const requestedModel = userGeminiModel === 'gemini-4-hydrogen' ? 'gemini-4-hydrogen' : 'gemini-3.8-flash';
-        const alignTimeoutMs = requestedModel === 'gemini-4-hydrogen' ? 58000 : 52000;
+        const requestedModel = AUDIO_ALIGN_AI_MODEL;
+        const alignTimeoutMs = 52000;
         if (liveAudioAlignInFlight) {
             if (liveAudioAlignStartedMs > 0 && (Date.now() - liveAudioAlignStartedMs) > alignTimeoutMs) {
                 liveAudioAlignEpoch += 1;
@@ -14243,6 +14280,7 @@
                 includeSportsSkip,
                 includeDubPhonetics: false,
                 isWarmup: Boolean(liveAutoPausedForWarmup || !dubLiveHasStartedOnce),
+                provider: getActiveAiProviderId(),
                 model: requestedModel,
                 apiKey: orderedKeys[0] || '',
                 backupKeys: orderedKeys.slice(1)
@@ -16404,8 +16442,7 @@
                 changedKeys.add(k);
                 if (k === 'targetLang') langChanged = true;
                 if (k === 'stripSoundTags') filterChanged = true;
-                if (k === 'aiTranslateEnabled' || k === 'geminiApiKey') aiChanged = true;
-                if (k === 'geminiModel' && Date.now() >= suppressAutoModelRestartUntil) aiChanged = true;
+                if (k === 'aiTranslateEnabled' || k === 'aiProviderMode' || k === 'aiActiveProvider' || k === 'aiProviderOrder' || k === 'aiFallbackOnBilling' || k === 'opencodeGoApiKey' || k === 'opencodeGoModel' || k === 'opencodeGoEnabled' || k === 'geminiApiKey' || k === 'geminiModel' || k === 'geminiEnabled') aiChanged = true;
                 if (k === 'dualEnabled' || k === 'dualLang') dualTrackChanged = true;
             }
             settings.targetLang = String(settings.targetLang || DEFAULT_PRIMARY_LANG).trim() || DEFAULT_PRIMARY_LANG;
@@ -16459,22 +16496,7 @@
                 handleDubVocalBgDuckInput(settings.dubVocalBgDuck, false);
             }
             settings.dubLiveTranslateUserSet = Boolean(settings.dubLiveTranslateUserSet);
-            const keysNowOnChange = getOrderedApiKeys();
-            if (
-                supportsVoiceDubbing
-                && (changedKeys.has('geminiApiKey') || changedKeys.has('geminiBackupKeys'))
-                && keysNowOnChange.length > 0
-                && !settings.dubLiveTranslateUserSet
-                && !settings.dubLiveTranslate
-            ) {
-                settings.dubLiveTranslate = true;
-                changedKeys.add('dubLiveTranslate');
-                saveSettings({ dubLiveTranslate: true });
-            }
             settings.dubLiveTranslate = Boolean(settings.dubLiveTranslate);
-            if (!supportsLocalTts && !settings.dubLiveTranslate) {
-                settings.dubLiveTranslate = true;
-            }
             if (changedKeys.has('dubLiveTranslate')) {
                 applyDubLiveTranslateToggle(settings.dubLiveTranslate, false);
             }
@@ -16531,9 +16553,7 @@
                 if (subTextEl) hideText(subTextEl);
             }
             settings.aiTranslateEnabled = Boolean(settings.aiTranslateEnabled);
-            settings.geminiApiKey = String(settings.geminiApiKey || '');
-            settings.geminiBackupKeys = sanitizeBackupKeys(settings.geminiBackupKeys, settings.geminiApiKey);
-            settings.geminiModel = normalizeGeminiModelId(settings.geminiModel);
+            normalizeAiProviderSettings();
             const textEl = document.getElementById('fysText');
             if (textEl) {
                 textEl.style.fontSize = `${settings.fontSize}px`;
@@ -16625,7 +16645,7 @@
                 const multiSpeakerMapSummary = (lookaheadClusterer && typeof lookaheadClusterer.getDebugSummary === 'function')
                     ? lookaheadClusterer.getDebugSummary()
                     : '';
-                const curCacheKey = `${getCurrentVideoId()}|${resolvedLang || getEffectivePrimaryLang()}|${settings.stripSoundTags !== false ? '1' : '0'}${normalizeGeminiModelId(settings.geminiModel) === HYDROGEN_GEMINI_MODEL ? '|h4' : ''}`;
+                const curCacheKey = `${getCurrentVideoId()}|${resolvedLang || getEffectivePrimaryLang()}|${settings.stripSoundTags !== false ? '1' : '0'}${getActiveAiModel() === 'gemini-4-hydrogen' ? '|h4' : ''}`;
                 const curCachedAi = aiTranslationCache.get(curCacheKey);
                 const activeRosterStr = (curCachedAi && curCachedAi.speakerRoster) ? curCachedAi.speakerRoster : '';
                 const speakerAssignments = [];

@@ -23,11 +23,12 @@
   ],
   "host_permissions": [
     "https://www.youtube.com/*",
+    "https://opencode.ai/*",
     "https://generativelanguage.googleapis.com/*"
   ],
   "background": {
     "scripts": [
-      "src/live-translate.js",
+      "src/opencode-go.js",
       "src/supertonic-frontend.js",
       "src/tts-offscreen.js",
       "src/background.js"
@@ -68,14 +69,15 @@
   ],
   "browser_specific_settings": {
     "gecko": {
-      "id": "fix-youtube-subtitles@gitcodeci19.github.io",
+      "id": "subtitlelens@users.noreply.github.com",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": [
           "none"
         ],
         "optional": [
-          "websiteContent"
+          "websiteContent",
+          "authenticationInfo"
         ]
       }
     }

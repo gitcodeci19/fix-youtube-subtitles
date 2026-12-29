@@ -514,16 +514,26 @@
                     try { player.loadModule('captions'); } catch (_e) { }
                 }
                 const ccBtn = player.querySelector('.ytp-subtitles-button');
+                const selectFirstTrack = () => {
+                    if (typeof player.getOption !== 'function' || typeof player.setOption !== 'function') return false;
+                    try {
+                        const tracks = player.getOption('captions', 'tracklist');
+                        if (Array.isArray(tracks) && tracks.length > 0) {
+                            player.setOption('captions', 'track', tracks[0]);
+                            return true;
+                        }
+                    } catch (_e) { }
+                    return false;
+                };
                 if (!ccBtn || ccBtn.getAttribute('aria-pressed') !== 'true') {
                     if (typeof player.toggleSubtitles === 'function') {
                         try { player.toggleSubtitles(); } catch (_e) { }
-                    } else if (typeof player.getOption === 'function' && typeof player.setOption === 'function') {
-                        try {
-                            const tracks = player.getOption('captions', 'tracklist');
-                            if (Array.isArray(tracks) && tracks.length > 0) {
-                                player.setOption('captions', 'track', tracks[0]);
-                            }
-                        } catch (_e) { }
+                        setTimeout(() => {
+                            const btnNow = player.querySelector('.ytp-subtitles-button');
+                            if (!btnNow || btnNow.getAttribute('aria-pressed') !== 'true') selectFirstTrack();
+                        }, 120);
+                    } else {
+                        selectFirstTrack();
                     }
                 }
                 return;

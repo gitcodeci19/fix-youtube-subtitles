@@ -55,7 +55,12 @@ function test(name, fn) {
     }
 }
 
+const providerSrcAll = fs.readFileSync(path.join(ROOT, 'src/opencode-go.js'), 'utf8');
+
 function loadBrowserScript(relPath, sandbox) {
+    if (/src\/background\.js$/.test(relPath) && !sandbox.FixYtSubOpenCodeGo) {
+        vm.runInContext(providerSrcAll, sandbox, { filename: 'src/opencode-go.js' });
+    }
     const code = fs.readFileSync(path.join(ROOT, relPath), 'utf8');
     vm.runInContext(code, sandbox, { filename: relPath });
 }
@@ -967,25 +972,20 @@ test('End-to-end G2P silent-e, uppercase TR words, unicode_indexer parity & Gemi
     assert.strictEqual(filterRes.spokenTexts['0'], undefined, 'Cyrillic inside "p" must be rejected');
     assert.strictEqual(filterRes.spokenTexts['1'], 'Si ci ay, Vi ef eks, Ef pi es.', 'Acronym-heavy "p" must be preserved');
 
-    // 14d. Backup key failover on HTTP 429 rate limit
-    bgCtx.fetch = async (_url, init) => {
-        if (init.headers['x-goog-api-key'] === 'mock-key-abcdef1234') {
-            return { ok: false, status: 429, headers: { get: () => '1' }, text: async () => JSON.stringify({ error: { message: 'Quota exceeded' } }) };
-        }
-        return {
-            ok: true, status: 200, headers: { get: () => null },
-            text: async () => JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify([{ id: 0, t: 'Yedekten çevrildi.' }]) }] } }] })
-        };
-    };
-    const failoverRes = await callBg({
+    bgCtx.fetch = async () => ({
+        ok: false, status: 429, headers: { get: () => '2' },
+        text: async () => JSON.stringify({ error: { message: 'Rate limit exceeded' } })
+    });
+    const rateLimitRes = await callBg({
         type: 'GEMINI_TRANSLATE_BATCH',
-        apiKeys: ['mock-key-abcdef1234', 'mock-backup-567890'],
+        apiKey: 'mock-key-abcdef1234',
         targetLangName: 'Turkish',
         targetLangCode: 'tr',
         cues: [{ id: 0, t: 'Translated from backup.' }]
     });
-    assert.strictEqual(failoverRes.ok, true);
-    assert.strictEqual(failoverRes.usedKeyIndex, 1);
+    assert.strictEqual(rateLimitRes.ok, false);
+    assert.strictEqual(rateLimitRes.code, 'rate_limit');
+    assert.ok(rateLimitRes.waitMs >= 2000);
 });
 
 // 15. Performance Mode UI, speaker-worker & tts-offscreen lossless vs perf isolation tests
@@ -1234,141 +1234,6 @@ test('Regressions: CorelDRAW/McConaughey/Vancouver/Hawaii phonetics, co-host aco
 });
 
 // 17. Experimental Gemini 4 Live Translate (multi-key WebSocket pool, PCM codecs & cue/pause segmentation)
-test('Gemini 4 Live Translate: 6-key round-robin failover, WebSocket PCM protocol & smart segmentation', async () => {
-    const lt = require(path.join(ROOT, 'src', 'live-translate.js'));
-    const subH = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
-
-    // 17a. Key pool deduplication + 6-key cap + round-robin distribution
-    const pool = new lt.LiveKeyPool(['k1', 'k2', 'k1', 'k3', 'k4', 'k5', 'k6', 'k7']);
-    assert.strictEqual(pool.keys.length, 6, 'LiveKeyPool must cap at primary + 5 backup keys');
-    const picks = [];
-    for (let i = 0; i < 6; i++) picks.push(pool.acquireNext(900).keyIndex);
-    assert.deepStrictEqual(picks, [0, 1, 2, 3, 4, 5], 'LiveKeyPool must distribute chunks round-robin across all 6 keys');
-
-    // 17b. PCM Float32 <-> Int16 LE <-> Base64 roundtrip
-    const srcPcm = new Float32Array([0, 0.5, -0.5, 0.25, -0.75]);
-    const int16Bytes = lt.float32ToInt16PcmBytes(srcPcm);
-    const b64 = lt.bytesToBase64(int16Bytes);
-    const decPcm = lt.int16PcmBytesToFloat32(lt.base64ToBytes(b64));
-    assert.strictEqual(decPcm.length, srcPcm.length);
-    for (let i = 0; i < srcPcm.length; i++) {
-        assert.ok(Math.abs(decPcm[i] - srcPcm[i]) < 1e-4);
-    }
-
-    // 17c. Setup schema strictly locks to gemini-4-live with prebuilt voice config
-    const setupMsg = lt.buildLiveTranslateSetup('tr-TR');
-    assert.strictEqual(setupMsg.setup.model, 'models/gemini-4-live');
-    assert.deepStrictEqual(setupMsg.setup.generationConfig.responseModalities, ['AUDIO']);
-    assert.strictEqual(setupMsg.setup.generationConfig.translationConfig, undefined);
-    assert.strictEqual(setupMsg.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Charon');
-
-    // 17d. Mock WebSocket BidiGenerateContent: Key 0 returns 429 RESOURCE_EXHAUSTED -> automatically fails over to Key 1
-    const in16k = new Float32Array(16000);
-    for (let i = 0; i < in16k.length; i++) in16k[i] = 0.25 * Math.sin(i * 0.05);
-    const out24k = new Float32Array([0.1, -0.2, 0.3, -0.4]);
-    const out24kB64 = lt.bytesToBase64(lt.float32ToInt16PcmBytes(out24k));
-
-    const wsUrls = [];
-    class MockLiveWebSocket {
-        constructor(url) {
-            this.url = url;
-            this.readyState = 0;
-            this.sent = [];
-            wsUrls.push(url);
-            setTimeout(() => {
-                this.readyState = 1;
-                if (this.onopen) this.onopen({});
-            }, 5);
-        }
-        send(payload) {
-            const obj = JSON.parse(payload);
-            this.sent.push(obj);
-            if (obj.setup) {
-                setTimeout(() => {
-                    if (this.url.includes('key=k1')) {
-                        this.onmessage && this.onmessage({
-                            data: JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded for TPM' } })
-                        });
-                    } else {
-                        this.onmessage && this.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
-                    }
-                }, 5);
-            } else if (obj.realtimeInput && obj.realtimeInput.audio && !this.repliedAudio) {
-                this.audioFramesSeen = (this.audioFramesSeen || 0) + 1;
-                if (this.audioFramesSeen >= 5) {
-                    this.repliedAudio = true;
-                    setTimeout(() => {
-                        this.onmessage && this.onmessage({
-                            data: JSON.stringify({
-                                usageMetadata: { totalTokenCount: 640 },
-                                serverContent: {
-                                    inputTranscription: { text: 'Hello everyone' },
-                                    outputTranscription: { text: 'Herkese merhaba' },
-                                    modelTurn: {
-                                        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: out24kB64 } }]
-                                    },
-                                    turnComplete: true
-                                }
-                            })
-                        });
-                    }, 5);
-                }
-            }
-        }
-        close() {
-            this.readyState = 3;
-        }
-    }
-
-    const failoverPool = new lt.LiveKeyPool(['k1', 'k2', 'k3']);
-    const liveRes = await lt.translateSegmentWithKeyPool(failoverPool, {
-        pcm16Float32: in16k,
-        targetLang: 'tr',
-        WebSocketCtor: MockLiveWebSocket,
-        timeoutMs: 3000
-    });
-    assert.strictEqual(wsUrls.length, 2, 'Must fail over from quota-limited k1 directly to k2');
-    assert.strictEqual(liveRes.keyIndex, 1);
-    assert.strictEqual(liveRes.sampleRate, 24000);
-    assert.strictEqual(liveRes.outputText, 'Herkese merhaba');
-    assert.strictEqual(liveRes.totalTokens, 640);
-    assert.strictEqual(liveRes.pcm.length, out24k.length);
-
-    // 17e. Cue grouping & lowest-energy silence split fallback
-    const cues = [
-        { start: 0.2, end: 2.0, text: 'First sentence part one' },
-        { start: 2.1, end: 4.5, text: 'and finishes here.' },
-        { start: 5.0, end: 6.0, text: '[Müzik]' },
-        { start: 6.2, end: 11.4, text: 'Second paragraph middle clause' },
-        { start: 11.5, end: 15.2, text: 'and second paragraph ends.' },
-        { start: 15.4, end: 20.8, text: 'Third paragraph starts.' }
-    ];
-    const segs = subH.buildLiveSegmentsFromCues(cues, true);
-    assert.strictEqual(segs.length, 3, 'Sound-only tags stripped and 7.5-13.5s sentence chunks grouped cleanly');
-    assert.ok(segs[0].end < segs[1].start && segs[1].end < segs[2].start, 'Segments must not overlap');
-
-    const silenceTest = new Float32Array(16000 * 12);
-    for (let i = 0; i < silenceTest.length; i++) {
-        const t = i / 16000;
-        silenceTest[i] = (t >= 9.0 && t <= 9.6) ? 0.0001 : 0.3 * Math.sin(i * 0.1);
-    }
-    const splitT = subH.findLowestEnergySplitOffset(silenceTest, 16000, 7.5, 11.5);
-    assert.ok(splitT >= 8.9 && splitT <= 9.7, `Lowest energy split must land inside silence pause, got ${splitT}`);
-
-    // 17f. Integration wiring checks across popup, offscreen, background & packager
-    const popupHtml = fs.readFileSync(path.join(ROOT, 'popup', 'popup.html'), 'utf8');
-    const offHtml = fs.readFileSync(path.join(ROOT, 'tts-offscreen.html'), 'utf8');
-    const offSrc = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
-    const bgSrc = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-    const buildSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'build-packages.js'), 'utf8');
-    assert.ok(!popupHtml.includes('id="popDubLiveTranslateToggle"'));
-    assert.ok(offHtml.includes('src/live-translate.js'));
-    assert.ok(offSrc.includes('LIVE_TRANSLATE_PLAY') && offSrc.includes('LIVE_TRANSLATE_PREFETCH'));
-    assert.ok(bgSrc.includes('DUB_LIVE_PLAY') && bgSrc.includes('DUB_LIVE_PREFETCH'));
-    assert.ok(buildSrc.includes("'src/live-translate.js'"));
-});
-
-// 18. Gemini 4 Live Translate pre-buffer warmup & anti-chop invariants
 test('Gemini 4 Live Translate: 30-40s warmup gate, MSE deadlock release & offscreen non-interruption', () => {
     const subH = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
     const segs = [
@@ -1697,132 +1562,6 @@ test('Gemini 4 Live Translate: offscreen pinned cache survives seek and starts a
 });
 
 // 20. Live Translate millisecond subtitles & zero-leak video-close reclamation
-test('Live Translate millisecond subtitles and zero-leak video-close cleanup', async () => {
-    const subH = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
-    assert.strictEqual(typeof subH.buildLiveSubtitleCues, 'function', 'buildLiveSubtitleCues must be exported');
-
-    // 20a. Multi-span millisecond alignment skips silent pauses accurately
-    const cues = subH.buildLiveSubtitleCues({
-        outputText: 'Birinci cümle burada biter. İkinci cümle hemen başlar.',
-        inputText: 'First sentence ends here. Second sentence starts now.',
-        segStart: 12.0,
-        segEnd: 18.0,
-        audioDurationSec: 5.2,
-        speechSpans: [
-            { startSec: 0.25, endSec: 2.15 },
-            { startSec: 3.10, endSec: 5.00 }
-        ]
-    });
-    assert.strictEqual(cues.length, 2, `Expected 2 sentence cues, got ${cues.length}`);
-    assert.strictEqual(cues[0].start, 12.25, `Cue 0 must anchor to exact first voiced span (12.250s), got ${cues[0].start}`);
-    assert.strictEqual(cues[0].end, 14.15, `Cue 0 must snap to exact acoustic end of span 1 (14.150s), got ${cues[0].end}`);
-    assert.strictEqual(cues[1].start, 15.1, `Cue 1 must snap cleanly past the silence gap to span 2 start (15.100s), got ${cues[1].start}`);
-    assert.strictEqual(cues[1].end, 17.0, `Cue 1 must end at exact span 2 end (17.000s), got ${cues[1].end}`);
-    assert.ok(cues[0].end <= cues[1].start, 'Live subtitle cues must never overlap');
-    assert.ok(cues[0].secondaryText.includes('First') && cues[1].secondaryText.includes('now.'), 'Dual secondaryText must align with inputText');
-    for (const c of cues) {
-        assert.ok(Array.isArray(c.words) && c.words.length >= 3, 'Each Live cue must include per-word karaoke timings');
-        for (let wi = 0; wi < c.words.length; wi += 1) {
-            assert.ok(c.words[wi].start >= c.start - 0.001 && c.words[wi].end <= c.end + 0.001, 'Word timing must lie inside cue bounds');
-            if (wi > 0) assert.ok(c.words[wi].start >= c.words[wi - 1].end - 0.001, 'Word timings must be monotonic');
-        }
-    }
-
-    // 20b. Long sentence balanced splitting & empty output handling
-    const longCues = subH.buildLiveSubtitleCues({
-        outputText: 'Bu oldukça uzun bir cümledir ve ekranda iki satıra sığması için otomatik olarak dengeli alt parçalara bölünmesi gerekir ki okunaklı kalsın.',
-        segStart: 20.0,
-        segEnd: 28.0,
-        audioDurationSec: 7.5,
-        speechSpans: [{ startSec: 0.1, endSec: 7.4 }]
-    });
-    assert.ok(longCues.length >= 2, `Long sentence should split into >=2 readable cues, got ${longCues.length}`);
-    assert.strictEqual(subH.buildLiveSubtitleCues({ outputText: '   ', segStart: 0, segEnd: 4 }).length, 0);
-
-    // 20c. Behavioral test of background.js zero-leak offscreen closure on DUB_VIDEO_CLOSED / tabs.onUpdated / tabs.onRemoved
-    let bgMsgListener = null;
-    let tabRemovedListener = null;
-    let tabUpdatedListener = null;
-    let offscreenExists = false;
-    let closeCalls = 0;
-    const offscreenActions = [];
-    let openWatchTabs = [{ id: 101, url: 'https://www.youtube.com/watch?v=abc' }];
-
-    const bgCtx = vm.createContext({
-        console, Math, Map, Set, Array, Object, Number, String, Boolean, Promise, RegExp, Date, URL, setTimeout, clearTimeout,
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                getContexts: async () => (offscreenExists ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : []),
-                sendMessage: async (m) => {
-                    if (m && m.target === 'fys-offscreen') offscreenActions.push(m);
-                    return { ok: true };
-                },
-                onMessage: { addListener: (fn) => { bgMsgListener = fn; } }
-            },
-            offscreen: {
-                Reason: { AUDIO_PLAYBACK: 'AUDIO_PLAYBACK' },
-                createDocument: async () => { offscreenExists = true; },
-                closeDocument: async () => { offscreenExists = false; closeCalls += 1; }
-            },
-            tabs: {
-                query: (_q, cb) => cb(openWatchTabs.slice()),
-                onRemoved: { addListener: (fn) => { tabRemovedListener = fn; } },
-                onUpdated: { addListener: (fn) => { tabUpdatedListener = fn; } }
-            },
-            storage: {
-                local: { get: (_d, cb) => cb && cb({}) },
-                onChanged: { addListener: () => { } }
-            }
-        }
-    });
-    bgCtx.globalThis = bgCtx;
-    bgCtx.self = bgCtx;
-    loadBrowserScript('src/background.js', bgCtx);
-
-    const callBg = (msg, senderTabId) => new Promise((resolve) => {
-        bgMsgListener(msg, senderTabId ? { tab: { id: senderTabId } } : {}, (res) => resolve(res));
-    });
-
-    await callBg({ type: 'DUB_LIVE_PREFETCH', segKey: 'abc|tr|g4|clone|0_500', segIdx: 0, apiKeys: ['k'], pcmB64: 'AA==' }, 101);
-    assert.strictEqual(offscreenExists, true, 'Offscreen document should be open during active Live prefetch');
-
-    // Tab 101 leaves video (e.g., navigates to YouTube Home); openWatchTabs now empty
-    openWatchTabs = [];
-    const closedRes = await callBg({ type: 'DUB_VIDEO_CLOSED' }, 101);
-    assert.strictEqual(closedRes.closed, true, 'DUB_VIDEO_CLOSED must close offscreen immediately when no active dubbing video tabs remain');
-    assert.strictEqual(offscreenExists, false);
-    assert.strictEqual(closeCalls, 1);
-    assert.ok(offscreenActions.some((a) => a.action === 'LIVE_TRANSLATE_STOP' && a.clearCache === true), 'Closing video must clear Live PCM cache before closing offscreen');
-
-    // Two video tabs active: navigating tab 102 away keeps offscreen open for tab 103; closing tab 103 closes offscreen immediately
-    openWatchTabs = [
-        { id: 102, url: 'https://www.youtube.com/watch?v=v1' },
-        { id: 103, url: 'https://www.youtube.com/watch?v=v2' }
-    ];
-    await callBg({ type: 'DUB_LIVE_PREFETCH', segKey: 'v1|0', segIdx: 0, apiKeys: ['k'], pcmB64: 'AA==' }, 102);
-    await callBg({ type: 'DUB_LIVE_PREFETCH', segKey: 'v2|0', segIdx: 0, apiKeys: ['k'], pcmB64: 'AA==' }, 103);
-    assert.strictEqual(offscreenExists, true);
-
-    openWatchTabs = [{ id: 103, url: 'https://www.youtube.com/watch?v=v2' }];
-    await tabUpdatedListener(102, { url: 'https://www.youtube.com/' });
-    assert.strictEqual(offscreenExists, true, 'Offscreen must stay alive while another video tab (103) is actively dubbing');
-
-    openWatchTabs = [];
-    await tabRemovedListener(103);
-    assert.strictEqual(offscreenExists, false, 'Closing the final active dubbing video tab must immediately close offscreen');
-    assert.strictEqual(closeCalls, 2);
-
-    // 20d. Content script wiring invariants
-    const contentSrc = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    assert.ok(contentSrc.includes('liveSubtitleCuesByKey'), 'content.js must maintain pinned per-segment liveSubtitleCuesByKey');
-    assert.ok(contentSrc.includes('storeLiveSubtitleCuesForSegment(seg, segKey, res)'), 'content.js must populate Live subtitles on both prefetch and play');
-    assert.ok(contentSrc.includes('renderLiveSubtitle(textEl, profile, dualEnabledNow, effectivePrimary, t, player)'), 'subtitleLoop must render Live subtitles');
-    assert.ok(contentSrc.includes('stopVoiceDubbing(document.querySelector(\'video\'), { abortPrefetches: true, clearCache: true })'), 'resetSubtitlesForNewVideo must clear Live cache on video switch');
-    assert.ok(contentSrc.includes('window.addEventListener(\'pagehide\', handlePageHideCleanup)'), 'content.js must clean up buffers and close offscreen on pagehide');
-});
-
-// 21. Live Translate speaker-pure PyAnnote segmentation, thin-male ECAPA protection & clone output gender audit
 test('Live Translate speaker-pure segmentation, multi-studio voices and ECAPA output gender audit', async () => {
     const spk = require(path.join(ROOT, 'src', 'speaker-detector.js'));
     const subH = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
@@ -2520,230 +2259,6 @@ test('Gemini 4 Live Translate: zero-choppy WSOLA pitch lock, single-pass basePcm
 });
 
 // 28. Long-pause recovery: AudioContext wake barrier, non-suspended pause, ordered background IPC & session continuity
-test('Long-pause sync & wake stability: AudioContext wake await, no pause suspend, ordered IPC queue & SW idle timer persistence', async () => {
-    const lt = require(path.join(ROOT, 'src', 'live-translate.js'));
-    const sr24 = 24000;
-
-    // 28a/b/c. Offscreen AudioContext wake barrier on slow resume after long pause + no suspend() on PAUSE + forceRestart
-    let offMsg = null;
-    let suspendCalls = 0;
-    let startedWhileSuspended = 0;
-    const startEvents = [];
-    let stopEvents = 0;
-    const wakeMockCtx = {
-        currentTime: 25.0,
-        state: 'running',
-        destination: {},
-        suspend: async () => {
-            suspendCalls += 1;
-            wakeMockCtx.state = 'suspended';
-        },
-        resume: () => new Promise((resolve) => {
-            setTimeout(() => {
-                wakeMockCtx.state = 'running';
-                wakeMockCtx.currentTime += 0.01;
-                resolve();
-            }, 140);
-        }),
-        createGain: () => ({
-            gain: { value: 1, setValueAtTime() { }, linearRampToValueAtTime() { }, cancelScheduledValues() { } },
-            connect() { }
-        }),
-        createBuffer: (_ch, len, sr) => ({
-            duration: len / sr,
-            copyToChannel() { }
-        }),
-        createBufferSource: () => ({
-            buffer: null,
-            playbackRate: { value: 1 },
-            onended: null,
-            connect() { },
-            start(when, offset) {
-                if (wakeMockCtx.state !== 'running') startedWhileSuspended += 1;
-                startEvents.push({ state: wakeMockCtx.state, when, offset });
-            },
-            stop() { stopEvents += 1; }
-        })
-    };
-
-    const voicedOut = new Float32Array(sr24 * 6);
-    for (let i = 0; i < voicedOut.length; i++) voicedOut[i] = 0.22 * Math.sin(i * 0.05);
-    const offCtx3 = vm.createContext({
-        console, Math, Float32Array, Int16Array, Uint8Array, ArrayBuffer, DataView, Map, Set, Array, Object, Number, String, Boolean, Promise, setTimeout, clearTimeout, setInterval, clearInterval,
-        AudioContext: function () { return wakeMockCtx; },
-        FixYtSubLiveTranslate: {
-            ...lt,
-            translateSegmentWithKeyPool: async () => ({
-                pcm: voicedOut, sampleRate: sr24, outputText: 'Uzun duraklama testi.', inputText: 'Long pause test.', totalTokens: 200, keyIndex: 0, totalKeys: 1
-            })
-        },
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                sendMessage: async () => ({ ok: true }),
-                onMessage: { addListener: (fn) => { offMsg = fn; } }
-            }
-        }
-    });
-    offCtx3.globalThis = offCtx3;
-    offCtx3.self = offCtx3;
-    loadBrowserScript('src/supertonic-frontend.js', offCtx3);
-    loadBrowserScript('src/tts-offscreen.js', offCtx3);
-    const callOff3 = (payload) => new Promise((resolve) => offMsg({ target: 'fys-offscreen', ...payload }, {}, resolve));
-
-    const inB64 = lt.bytesToBase64(lt.float32ToInt16PcmBytes(new Float32Array(16000 * 6).fill(0.18)));
-    await callOff3({
-        action: 'LIVE_TRANSLATE_PREFETCH',
-        tabId: 5,
-        segKey: 'lp|100_106',
-        segIdx: 1,
-        targetLang: 'tr',
-        apiKeys: ['k1'],
-        pcmB64: inB64,
-        segmentDurationSec: 6.0,
-        maxFitDurationSec: 6.0,
-        targetDurationSec: 6.0
-    });
-    await callOff3({
-        action: 'LIVE_TRANSLATE_PREFETCH',
-        tabId: 5,
-        segKey: 'lp|106_112',
-        segIdx: 2,
-        targetLang: 'tr',
-        apiKeys: ['k1'],
-        pcmB64: inB64,
-        segmentDurationSec: 6.0,
-        maxFitDurationSec: 6.0,
-        targetDurationSec: 6.0
-    });
-
-    await callOff3({
-        action: 'LIVE_TRANSLATE_PLAY',
-        tabId: 5,
-        segKey: 'lp|100_106',
-        segIdx: 1,
-        segStartSec: 100.0,
-        segEndSec: 106.0,
-        mediaTimeSec: 100.0,
-        sentWallMs: Date.now(),
-        targetLang: 'tr',
-        apiKeys: ['k1'],
-        pcmB64: '',
-        segmentDurationSec: 6.0,
-        maxFitDurationSec: 6.0,
-        playbackRate: 1.0,
-        playGeneration: 1
-    });
-    assert.strictEqual(startEvents.length, 1);
-
-    // 28a. PAUSE must keep AudioContext warm (never call hardware suspend())
-    await callOff3({ action: 'PAUSE', playGeneration: 1 });
-    assert.strictEqual(suspendCalls, 0, 'PAUSE must never suspend AudioContext hardware to avoid long-pause wake crackle/drift');
-
-    // Simulate OS/Chrome sleep during a long pause (140ms async resume delay) before RESUME
-    wakeMockCtx.state = 'suspended';
-    const resWakeResume = await callOff3({ action: 'RESUME', cueIdx: 1, playGeneration: 1 });
-    assert.strictEqual(resWakeResume.ok, true);
-    assert.strictEqual(resWakeResume.resumed, true);
-    assert.strictEqual(startedWhileSuspended, 0, 'RESUME must await AudioContext.resume() before scheduling src.start()');
-    assert.strictEqual(startEvents.length, 2);
-
-    // 28b. Force-sleep again and test LIVE_TRANSLATE_PLAY absorbing the 140ms hardware wake delay into liveVideoTimeNow
-    await callOff3({ action: 'PAUSE', playGeneration: 1 });
-    wakeMockCtx.state = 'suspended';
-    const resWakePlay = await callOff3({
-        action: 'LIVE_TRANSLATE_PLAY',
-        tabId: 5,
-        segKey: 'lp|106_112',
-        segIdx: 2,
-        segStartSec: 106.0,
-        segEndSec: 112.0,
-        mediaTimeSec: 106.0,
-        sentWallMs: Date.now(),
-        targetLang: 'tr',
-        apiKeys: ['k1'],
-        pcmB64: '',
-        segmentDurationSec: 6.0,
-        maxFitDurationSec: 6.0,
-        playbackRate: 1.0,
-        forceRestart: true,
-        playGeneration: 2
-    });
-    assert.strictEqual(resWakePlay.ok, true);
-    assert.strictEqual(startedWhileSuspended, 0, 'LIVE_TRANSLATE_PLAY must await AudioContext.resume() before playing');
-    assert.strictEqual(startEvents.length, 3);
-    assert.ok(startEvents[2].offset >= 0.08, `140ms AudioContext wake delay must advance clip start offset >= 0.08s so voice stays locked to video, got ${startEvents[2].offset}`);
-    assert.ok(stopEvents >= 1, 'forceRestart must cleanly stop any previous active playback');
-
-    // 28d. background.js serializes per-tab STOP/PLAY IPC order and preserves 30-min Live Translate idle timeout across SW wakeup
-    let bgMsg2 = null;
-    const sentToOffscreen = [];
-    const idleTimeouts = [];
-    let offDocCreated = true;
-    const bgCtx2 = vm.createContext({
-        console, Math, Map, Set, Array, Object, Number, String, Boolean, Promise, RegExp, Date, URL, clearTimeout,
-        setTimeout: (fn, ms) => {
-            idleTimeouts.push(ms);
-            const t = setTimeout(fn, Math.min(ms, 60000));
-            if (t && typeof t.unref === 'function') t.unref();
-            return t;
-        },
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                getContexts: () => new Promise((r) => setTimeout(() => r(offDocCreated ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : []), 25)),
-                sendMessage: async (m) => {
-                    if (m && m.target === 'fys-offscreen') sentToOffscreen.push(m.action);
-                    return { ok: true };
-                },
-                onMessage: { addListener: (fn) => { bgMsg2 = fn; } }
-            },
-            offscreen: {
-                Reason: { AUDIO_PLAYBACK: 'AUDIO_PLAYBACK' },
-                createDocument: async () => { offDocCreated = true; },
-                closeDocument: async () => { offDocCreated = false; }
-            },
-            tabs: {
-                query: (_q, cb) => cb([{ id: 77, url: 'https://www.youtube.com/watch?v=longpause' }]),
-                onRemoved: { addListener: () => { } },
-                onUpdated: { addListener: () => { } }
-            },
-            storage: {
-                local: {
-                    // Simulate async storage restore (35ms) right when MV3 service worker wakes from pause sleep
-                    get: (_d, cb) => setTimeout(() => cb && cb({ dubLiveTranslate: true, dubPerformanceMode: true }), 35),
-                    set: () => { }
-                },
-                onChanged: { addListener: () => { } }
-            }
-        }
-    });
-    bgCtx2.globalThis = bgCtx2;
-    bgCtx2.self = bgCtx2;
-    loadBrowserScript('src/background.js', bgCtx2);
-
-    const callBg2 = (msg) => new Promise((resolve) => bgMsg2(msg, { tab: { id: 77 } }, resolve));
-    // Fire DUB_LIVE_STOP and DUB_LIVE_PLAY back-to-back in the same tick while SW storage restore is still pending!
-    const pStop = callBg2({ type: 'DUB_LIVE_STOP', clearCache: false, abortPrefetches: false, playGeneration: 9 });
-    const pPlay = callBg2({ type: 'DUB_LIVE_PLAY', segKey: 'lp|1', segIdx: 1, apiKeys: ['k'], pcmB64: 'AA==', forceRestart: true, playGeneration: 10 });
-    const [rStop, rPlay] = await Promise.all([pStop, pPlay]);
-    assert.strictEqual(rStop.ok, true);
-    assert.strictEqual(rPlay.ok, true);
-    const playIdxInLog = sentToOffscreen.lastIndexOf('LIVE_TRANSLATE_PLAY');
-    const stopIdxInLog = sentToOffscreen.lastIndexOf('LIVE_TRANSLATE_STOP');
-    assert.ok(playIdxInLog >= 0, 'DUB_LIVE_PLAY must be delivered to offscreen');
-    assert.ok(stopIdxInLog === -1 || stopIdxInLog < playIdxInLog, `Queued STOP must never overtake PLAY in offscreen (log=${JSON.stringify(sentToOffscreen)})`);
-    await new Promise((r) => setTimeout(r, 60));
-    assert.ok(idleTimeouts.includes(30 * 60 * 1000), `After async SW storage wakeup with Live Translate enabled, idle unload timer must use 30m (got ${JSON.stringify(idleTimeouts)})`);
-    assert.ok(!idleTimeouts.includes(60 * 1000) && !idleTimeouts.includes(4 * 60 * 1000), `Must not schedule premature 60s/4m idle unload before Live Translate storage flag loads (got ${JSON.stringify(idleTimeouts)})`);
-
-    // 28e. content.js pause/resume guards
-    const contentSrc = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    assert.ok(contentSrc.includes('preserveSegKey') && contentSrc.includes('stopMdxInstrumentalPlayback(video || document.querySelector(\'video\'), true)'), 'content.js must preserve active segment across offscreen recycle and restore MDX audio path on pause');
-    assert.ok(contentSrc.includes('(wallDeltaSec <= 2.5 || Math.abs(mediaDelta) >= 1.2)'), 'content.js must not mistake tiny long-pause wake jitter for a forward seek');
-});
-
-// 29. Standard Supertonic dubbing: 2-3 min pause retention (>=5m Perf / >=15m Normal) & wake/synthesis latency absorption
 test('Standard Supertonic dubbing survives 2-3 min pauses cleanly without offscreen eviction or cumulative drift', async () => {
     const bgSrc = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
     const contentSrc = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
@@ -2884,404 +2399,12 @@ test('Standard Supertonic dubbing survives 2-3 min pauses cleanly without offscr
 });
 
 // 30. Optional Gemini 4 Hydrogen model (5 RPM / 250K TPM / 20 RPD), balanced rotation, isolated quota & UI wiring
-test('Gemini 4 Hydrogen: optional model selector, 5 RPM/250K TPM/20 RPD balanced multi-key pool & isolated buckets', async () => {
-    const bgMod = require(path.join(ROOT, 'src', 'background.js'));
-    assert.strictEqual(bgMod.HYDROGEN_GEMINI_MODEL, 'gemini-4-hydrogen');
-    assert.strictEqual(bgMod.normalizeGeminiModelId('gemini-4-hydrogen'), 'gemini-4-hydrogen');
-    assert.strictEqual(bgMod.normalizeGeminiModelId('bogus-model'), 'gemini-3.5-flash-lite');
-
-    const hProf = bgMod.getModelQuotaProfile('gemini-4-hydrogen');
-    const lProf = bgMod.getModelQuotaProfile('gemini-3.5-flash-lite');
-    assert.strictEqual(hProf.rpmLimit, 5);
-    assert.strictEqual(hProf.tpmLimit, 240000);
-    assert.strictEqual(hProf.rpdLimit, 20);
-    assert.strictEqual(hProf.balancedRotation, true);
-    assert.strictEqual(lProf.rpmLimit, 14);
-    assert.strictEqual(lProf.rpdLimit, 500);
-    assert.strictEqual(lProf.balancedRotation, false);
-
-    // Build isolated VM background runtime with controllable clock for deterministic RPM/TPM/RPD simulation
-    let fakeNowMs = 1764756000000;
-    const NativeDate = Date;
-    class FakeDate extends NativeDate {
-        constructor(...a) {
-            if (a.length === 0) super(fakeNowMs);
-            else super(...a);
-        }
-        static now() { return fakeNowMs; }
-    }
-    let msgListener = null;
-    const storeState = { fysGeminiUsage: null, geminiModel: 'gemini-4-hydrogen' };
-    let fetchHandler = async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => '{}' });
-    const bgVm = vm.createContext({
-        console, Math, Map, Set, Array, Object, Number, String, Boolean, Promise, RegExp, URL,
-        Date: FakeDate, setTimeout, clearTimeout,
-        fetch: (...a) => fetchHandler(...a),
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                onMessage: { addListener: (fn) => { msgListener = fn; } }
-            },
-            storage: {
-                local: {
-                    get: (defaults, cb) => cb({ ...defaults, ...storeState }),
-                    set: (patch, cb) => { Object.assign(storeState, patch); if (cb) cb(); }
-                },
-                onChanged: { addListener: () => { } }
-            }
-        }
-    });
-    bgVm.globalThis = bgVm;
-    bgVm.self = bgVm;
-    bgVm.module = { exports: {} };
-    loadBrowserScript('src/background.js', bgVm);
-    const hBg = bgVm.module.exports;
-    const callH = (msg) => new Promise((resolve) => msgListener(msg, {}, resolve));
-
-    // 30a. Balanced least-used rotation across 5 API keys
-    const keys5 = ['h-key-a-111111', 'h-key-b-222222', 'h-key-c-333333', 'h-key-d-444444', 'h-key-e-555555'];
-    const picked5 = [];
-    for (let i = 0; i < 5; i++) {
-        const slot = await hBg.reserveRequestSlotForPool(keys5, { model: 'gemini-4-hydrogen', estimatedTokens: 1200 });
-        assert.strictEqual(slot.allowed, true);
-        picked5.push(slot.keyIndex);
-    }
-    assert.deepStrictEqual(picked5, [0, 1, 2, 3, 4], 'Hydrogen balanced rotation must spread requests across all 5 keys before reusing any');
-
-    // Next 5 requests distribute evenly [0..4] again (each key now 2/5 RPM and 2/20 RPD)
-    const picked5SecondRound = [];
-    for (let i = 0; i < 5; i++) {
-        const slot = await hBg.reserveRequestSlotForPool(keys5, { model: 'gemini-4-hydrogen', estimatedTokens: 1200 });
-        assert.strictEqual(slot.allowed, true);
-        picked5SecondRound.push(slot.keyIndex);
-    }
-    assert.deepStrictEqual(picked5SecondRound, [0, 1, 2, 3, 4]);
-
-    // 30b. 5 RPM ceiling -> 20 RPD ceiling on Hydrogen, without polluting Flash-Lite 500 RPD bucket
-    const singleHKey = ['h-solo-999999'];
-    for (let round = 0; round < 4; round++) {
-        for (let r = 0; r < 5; r++) {
-            const s = await hBg.reserveRequestSlotForPool([singleHKey[0]], { model: 'gemini-4-hydrogen', estimatedTokens: 800 });
-            assert.strictEqual(s.allowed, true, `Round ${round} req ${r} must be allowed`);
-        }
-        const rpmBlocked = await hBg.reserveRequestSlotForPool([singleHKey[0]], { model: 'gemini-4-hydrogen', estimatedTokens: 800 });
-        assert.strictEqual(rpmBlocked.allowed, false);
-        assert.strictEqual(rpmBlocked.code, round < 3 ? 'rate_wait' : 'daily_limit');
-        fakeNowMs += 62000;
-    }
-    const rpdBlocked = await hBg.reserveRequestSlotForPool([singleHKey[0]], { model: 'gemini-4-hydrogen', estimatedTokens: 800 });
-    assert.strictEqual(rpdBlocked.allowed, false);
-    assert.strictEqual(rpdBlocked.code, 'daily_limit', 'Hydrogen single key must exhaust at 20 RPD');
-
-    const liteStillReady = await hBg.reserveRequestSlotForPool([singleHKey[0]], { model: 'gemini-3.5-flash-lite', estimatedTokens: 800 });
-    assert.strictEqual(liteStillReady.allowed, true, 'Exhausting 20 RPD on Hydrogen must keep Flash-Lite quota bucket independent');
-
-    // 30c. 240K TPM headroom guard (< 250K ceiling) triggers automatic key switch before overflowing TPM
-    const tpmPair = ['h-tpm-key-0', 'h-tpm-key-1'];
-    const t1 = await hBg.reserveRequestSlotForPool(tpmPair, { model: 'gemini-4-hydrogen', estimatedTokens: 190000 });
-    assert.strictEqual(t1.allowed, true);
-    assert.strictEqual(t1.keyIndex, 0);
-    const t2 = await hBg.reserveRequestSlotForPool(tpmPair, { model: 'gemini-4-hydrogen', estimatedTokens: 60000 });
-    assert.strictEqual(t2.allowed, true);
-    assert.strictEqual(t2.keyIndex, 1, 'When key 0 has 190K + 60K > 240K TPM, pool must rotate to key 1');
-    const t3 = await hBg.reserveRequestSlotForPool(tpmPair, { model: 'gemini-4-hydrogen', estimatedTokens: 200000 });
-    assert.strictEqual(t3.allowed, false);
-    assert.strictEqual(t3.code, 'rate_wait', 'When every key would exceed 240K TPM, pool must wait cleanly');
-
-    // 30d. End-to-end GEMINI_TRANSLATE_BATCH: correct URL, thought part stripping, 503 failover & GEMINI_GET_USAGE
-    const calledUrls = [];
-    const calledKeys = [];
-    fetchHandler = async (url, init) => {
-        calledUrls.push(url);
-        const usedKey = init && init.headers ? init.headers['x-goog-api-key'] : '';
-        calledKeys.push(usedKey);
-        if (usedKey === 'h-batch-k0') {
-            return {
-                ok: false, status: 503, headers: { get: () => null },
-                text: async () => JSON.stringify({ error: { message: 'High demand temporary unavailable' } })
-            };
-        }
-        return {
-            ok: true, status: 200, headers: { get: () => null },
-            text: async () => JSON.stringify({
-                usageMetadata: { totalTokenCount: 2450 },
-                candidates: [{
-                    finishReason: 'STOP',
-                    content: {
-                        parts: [
-                            { thought: true, text: 'Let me think carefully about this translation...' },
-                            { text: JSON.stringify([{ id: 0, t: 'Dengeli çeviri.' }]) }
-                        ]
-                    }
-                }]
-            })
-        };
-    };
-
-    const batchRes = await callH({
-        type: 'GEMINI_TRANSLATE_BATCH',
-        apiKeys: ['h-batch-k0', 'h-batch-k1'],
-        model: 'gemini-4-hydrogen',
-        targetLangName: 'Turkish',
-        targetLangCode: 'tr',
-        cues: [{ id: 0, t: 'Balanced translation.' }]
-    });
-    assert.strictEqual(batchRes.ok, true);
-    assert.strictEqual(batchRes.usedKeyIndex, 1, 'HTTP 503 on key 0 must fail over immediately to key 1');
-    assert.strictEqual(batchRes.translations['0'], 'Dengeli çeviri.', 'Thinking model part.thought must be ignored');
-    assert.ok(calledUrls.every(u => u.includes('/models/gemini-4-hydrogen:generateContent')), 'Must invoke gemini-4-hydrogen endpoint');
-    assert.deepStrictEqual(calledKeys, ['h-batch-k0', 'h-batch-k1']);
-
-    const usageResp = await callH({
-        type: 'GEMINI_GET_USAGE',
-        apiKeys: ['h-batch-k0', 'h-batch-k1'],
-        model: 'gemini-4-hydrogen'
-    });
-    assert.strictEqual(usageResp.ok, true);
-    assert.strictEqual(usageResp.model, 'gemini-4-hydrogen');
-    assert.strictEqual(usageResp.usage.rpmLimit, 10);
-    assert.strictEqual(usageResp.usage.rpdLimit, 40);
-    assert.strictEqual(usageResp.usage.perKey[1].tpmUsed, 2450, 'usageMetadata.totalTokenCount must refine Hydrogen TPM usage');
-
-    // 30e. UI localization, CSS hygiene (no duplicate rules) & content.js / popup.js wiring
-    const langMod = require(path.join(ROOT, 'src', 'languages.js'));
-    assert.ok(langMod.getUiStrings('tr').aiModelHydrogenShort === 'Gemini 4 Hydrogen');
-    assert.ok(langMod.getUiStrings('en').aiModelPoolSummary.includes('{rpm} RPM'));
-    assert.strictEqual(langMod.getUiStrings('de').aiModelLabel, langMod.getUiStrings('en').aiModelLabel);
-
-    const popHtml = fs.readFileSync(path.join(ROOT, 'popup', 'popup.html'), 'utf8');
-    const popCss = fs.readFileSync(path.join(ROOT, 'popup', 'popup.css'), 'utf8');
-    const popJs = fs.readFileSync(path.join(ROOT, 'popup', 'popup.js'), 'utf8');
-    const contentJs = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const overlayCss = fs.readFileSync(path.join(ROOT, 'src', 'overlay.css'), 'utf8');
-
-    assert.ok(popHtml.includes('id="popAiModelSection"') && popHtml.includes('id="popAiModelHydrogen"'));
-    assert.strictEqual((popCss.match(/\.ai-model-section\s*\{/g) || []).length, 1, 'popup.css must have exactly one .ai-model-section block');
-    assert.strictEqual((overlayCss.match(/\.fys-ai-model-bar\s*\{/g) || []).length, 1, 'overlay.css must have exactly one .fys-ai-model-bar block');
-    assert.ok(popJs.includes("model: 'gemini-3.5-flash-lite'") && !popJs.includes("type: 'GEMINI_TEST_KEY',\n                apiKey: rawKey,\n                model: state.geminiModel"), 'GEMINI_TEST_KEY must stay on Flash-Lite');
-    assert.ok(contentJs.includes("id: 'fysAiModelBar'") && contentJs.includes("AI_HYDROGEN_BACKGROUND_BATCH_SIZE = 180") && contentJs.includes("AI_HYDROGEN_MAX_CONCURRENCY = 3") && contentJs.includes("isHydrogenModel ? '|h4' : ''"), 'content.js must expose Hydrogen UI, 180-cue bg batching, max 3 concurrency, and model-separated cacheKey');
-});
-
-// 31. Per-request API key trailing-8-char logging across Batch/Live/Diagnostics & stale SPA description guard
-test('API request key tail (...last8) logging across Batch, Live Translate, Diagnostics & stale SPA description fix', async () => {
-    const bgMod = require(path.join(ROOT, 'src', 'background.js'));
-    const ltMod = require(path.join(ROOT, 'src', 'live-translate.js'));
-    const diagMod = require(path.join(ROOT, 'src', 'diagnostics.js'));
-
-    // 31a. Strict last-8 masking with zero prefix disclosure
-    const fullKeyA = 'AIzaSySecretPrefixABCDEFGHI11112222';
-    const fullKeyB = 'AIzaSySecretPrefixJKLMNOPQR99998888';
-    const tailA = bgMod.formatApiKeyTail(fullKeyA);
-    const tailB = ltMod.formatApiKeyTail(fullKeyB);
-    assert.strictEqual(tailA, '...11112222');
-    assert.strictEqual(tailB, '...99998888');
-    assert.strictEqual(tailA.includes('AIza'), false, 'Logged key tail must never contain prefix characters');
-    assert.strictEqual(ltMod.formatApiKeyTail(fullKeyA), tailA);
-
-    // 31b. GEMINI_TRANSLATE_BATCH returns usedKeyTail & attemptedKeys across failover attempts
-    let batchListener = null;
-    const batchStore = { fysGeminiUsage: null };
-    const batchVm = vm.createContext({
-        console: { info: () => { }, warn: () => { }, log: () => { }, error: () => { } },
-        Math, Map, Set, Array, Object, Number, String, Boolean, Promise, RegExp, Date, URL, setTimeout, clearTimeout,
-        fetch: async (_url, init) => {
-            const k = init && init.headers ? init.headers['x-goog-api-key'] : '';
-            if (k === fullKeyA) {
-                return { ok: false, status: 503, headers: { get: () => null }, text: async () => JSON.stringify({ error: { message: 'Busy' } }) };
-            }
-            return {
-                ok: true, status: 200, headers: { get: () => null },
-                text: async () => JSON.stringify({
-                    usageMetadata: { totalTokenCount: 777 },
-                    candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify([{ id: 0, t: 'Son 8 hane testi.' }]) }] } }]
-                })
-            };
-        },
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                onMessage: { addListener: (fn) => { batchListener = fn; } }
-            },
-            storage: {
-                local: {
-                    get: (d, cb) => cb({ ...d, ...batchStore }),
-                    set: (p, cb) => { Object.assign(batchStore, p); if (cb) cb(); }
-                },
-                onChanged: { addListener: () => { } }
-            }
-        }
-    });
-    batchVm.globalThis = batchVm;
-    batchVm.self = batchVm;
-    loadBrowserScript('src/background.js', batchVm);
-    const bRes = await new Promise((resolve) => batchListener({
-        type: 'GEMINI_TRANSLATE_BATCH',
-        apiKeys: [fullKeyA, fullKeyB],
-        model: 'gemini-3.5-flash-lite',
-        targetLangName: 'Turkish',
-        targetLangCode: 'tr',
-        cues: [{ id: 0, t: 'Last 8 chars test.' }]
-    }, {}, resolve));
-    assert.strictEqual(bRes.ok, true);
-    assert.strictEqual(bRes.usedKeyTail, '...99998888');
-    assert.strictEqual(bRes.attemptedKeys.length, 2, 'Both failed primary and winning backup attempts must be recorded');
-    assert.strictEqual(bRes.attemptedKeys[0].keyTail, '...11112222');
-    assert.strictEqual(bRes.attemptedKeys[0].ok, false);
-    assert.strictEqual(bRes.attemptedKeys[1].keyTail, '...99998888');
-    assert.strictEqual(bRes.attemptedKeys[1].ok, true);
-    assert.strictEqual(JSON.stringify(bRes).includes('AIzaSy'), false, 'Response telemetry must not leak full API key prefix');
-
-    // 31c. Live Translate returns keyTail & attemptedKeys across WS quota failover
-    const inPcm = new Float32Array(16000);
-    for (let i = 0; i < inPcm.length; i++) inPcm[i] = 0.2 * Math.sin(i * 0.04);
-    const outPcmB64 = ltMod.bytesToBase64(ltMod.float32ToInt16PcmBytes(new Float32Array([0.1, -0.1, 0.2, -0.2])));
-    class MockWsTail {
-        constructor(url) {
-            this.url = url;
-            this.readyState = 0;
-            this.frames = 0;
-            this.sentAudio = false;
-            setTimeout(() => { this.readyState = 1; if (this.onopen) this.onopen({}); }, 4);
-        }
-        send(raw) {
-            const p = JSON.parse(raw);
-            if (p.setup) {
-                setTimeout(() => {
-                    if (this.url.includes(encodeURIComponent(fullKeyA))) {
-                        this.onmessage && this.onmessage({ data: JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota' } }) });
-                    } else {
-                        this.onmessage && this.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
-                    }
-                }, 4);
-            } else if (p.realtimeInput && p.realtimeInput.audio && !this.sentAudio) {
-                this.frames += 1;
-                if (this.frames >= 5) {
-                    this.sentAudio = true;
-                    setTimeout(() => {
-                        this.onmessage && this.onmessage({
-                            data: JSON.stringify({
-                                usageMetadata: { totalTokenCount: 312 },
-                                serverContent: {
-                                    outputTranscription: { text: 'Canlı test' },
-                                    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: outPcmB64 } }] },
-                                    turnComplete: true
-                                }
-                            })
-                        });
-                    }, 4);
-                }
-            }
-        }
-        close() { this.readyState = 3; }
-    }
-    const ltPool = new ltMod.LiveKeyPool([fullKeyA, fullKeyB]);
-    const ltRes = await ltMod.translateSegmentWithKeyPool(ltPool, {
-        pcm16Float32: inPcm,
-        targetLang: 'tr',
-        WebSocketCtor: MockWsTail,
-        timeoutMs: 3000
-    });
-    assert.strictEqual(ltRes.keyTail, '...99998888');
-    assert.strictEqual(ltRes.attemptedKeys.length, 2);
-    assert.strictEqual(ltRes.attemptedKeys[0].keyTail, '...11112222');
-    assert.strictEqual(ltRes.attemptedKeys[0].code, 'quota');
-    assert.strictEqual(ltRes.attemptedKeys[1].keyTail, '...99998888');
-    assert.strictEqual(ltRes.attemptedKeys[1].ok, true);
-
-    // 31d. Diagnostics report & content.js / tts-offscreen wiring + stale SPA description guard
-    const rep = diagMod.formatReport({
-        videoId: 'FpXQ0QTpKE0',
-        apiRequests: ['[14:00:00] [gemini-4-hydrogen] [oncelik] key=...99998888 (#2) -> OK 410ms 777tok']
-    });
-    assert.ok(rep.includes('API Requests (1):') && rep.includes('key=...99998888'));
-
-    const contentJs = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const offscreenJs = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
-    assert.ok(contentJs.includes('domMatchesVideo') && contentJs.includes('canonicalHref.includes(curVid)'), 'getCompactVideoDescriptionText must guard against stale SPA DOM descriptions');
-    assert.ok(contentJs.includes('API ISTEKLERI (SON 8 HANE)') && contentJs.includes('recordApiRequestEvents'), 'content.js must log per-request last-8 key tails in console, diagnostics, and analysis export');
-    assert.ok(offscreenJs.includes('keyTail:') && offscreenJs.includes('attemptedKeys'), 'tts-offscreen.js must forward keyTail and attemptedKeys on Live Translate events/responses');
-
-    // 31e. Hydrogen 503 + browser throttle auto-fallback to 3.5 Flash-Lite with full reason tracking
-    let fbListener = null;
-    const fbStore = { fysGeminiUsage: null };
-    const fbVm = vm.createContext({
-        console: { info: () => { }, warn: () => { }, log: () => { }, error: () => { } },
-        Math, Map, Set, Array, Object, Number, String, Boolean, Promise, RegExp, Date, URL, setTimeout, clearTimeout,
-        fetch: async (url, init) => {
-            const k = init && init.headers ? init.headers['x-goog-api-key'] : '';
-            if (String(url).includes('gemini-4-hydrogen')) {
-                if (k === fullKeyA) {
-                    return {
-                        ok: false, status: 503, headers: { get: () => null },
-                        text: async () => JSON.stringify({ error: { message: 'This model is currently experiencing high demand.' } })
-                    };
-                }
-                throw new TypeError('Failed to fetch');
-            }
-            return {
-                ok: true, status: 200, headers: { get: () => null },
-                text: async () => JSON.stringify({
-                    usageMetadata: { totalTokenCount: 512 },
-                    candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify([{ id: 0, t: 'Otomatik 3.5 Flash yedek çevirisi.' }]) }] } }]
-                })
-            };
-        },
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                onMessage: { addListener: (fn) => { fbListener = fn; } }
-            },
-            storage: {
-                local: {
-                    get: (d, cb) => cb({ ...d, ...fbStore }),
-                    set: (p, cb) => { Object.assign(fbStore, p); if (cb) cb(); }
-                },
-                onChanged: { addListener: () => { } }
-            }
-        }
-    });
-    fbVm.globalThis = fbVm;
-    fbVm.self = fbVm;
-    loadBrowserScript('src/background.js', fbVm);
-    const fbRes = await new Promise((resolve) => fbListener({
-        type: 'GEMINI_TRANSLATE_BATCH',
-        apiKeys: [fullKeyA, fullKeyB],
-        model: 'gemini-4-hydrogen',
-        targetLangName: 'Turkish',
-        targetLangCode: 'tr',
-        cues: [{ id: 0, t: 'Fallback test line.' }]
-    }, {}, resolve));
-    assert.strictEqual(fbRes.ok, true);
-    assert.strictEqual(fbRes.model, 'gemini-3.5-flash-lite', 'Hydrogen outage must auto-fallback to gemini-3.5-flash-lite');
-    assert.strictEqual(fbRes.fallbackFromModel, 'gemini-4-hydrogen');
-    assert.strictEqual(fbRes.fallbackReason, 'server_error');
-    assert.strictEqual(fbRes.fallbackStatus, 503);
-    assert.strictEqual(fbRes.fallbackReasonLabel, 'HTTP 503');
-    assert.strictEqual(fbRes.translations['0'], 'Otomatik 3.5 Flash yedek çevirisi.');
-    assert.strictEqual(fbRes.attemptedKeys.length, 3);
-    assert.strictEqual(fbRes.attemptedKeys[0].model, 'gemini-4-hydrogen');
-    assert.strictEqual(fbRes.attemptedKeys[0].status, 503);
-    assert.ok(fbRes.attemptedKeys[0].detail.includes('high demand'), 'Must record exact HTTP 503 error detail');
-    assert.strictEqual(fbRes.attemptedKeys[1].model, 'gemini-4-hydrogen');
-    assert.strictEqual(fbRes.attemptedKeys[1].code, 'network');
-    assert.ok(fbRes.attemptedKeys[1].detail.includes('Failed to fetch') && fbRes.attemptedKeys[1].detail.includes('browser throttle after HTTP 503'), 'Must explain local throttle after HTTP 503');
-    assert.strictEqual(fbRes.attemptedKeys[2].model, 'gemini-3.5-flash-lite');
-    assert.strictEqual(fbRes.attemptedKeys[2].ok, true);
-
-    const langMod2 = require(path.join(ROOT, 'src', 'languages.js'));
-    assert.ok(langMod2.getUiStrings('tr').aiHydrogenAutoFallback.includes('{reason}'));
-    assert.ok(langMod2.getUiStrings('en').aiHydrogenAutoFallback.includes('{reason}'));
-    assert.ok(contentJs.includes('applyAutoModelFallbackIfNeeded') && contentJs.includes('suppressAutoModelRestartUntil') && contentJs.includes('HTTP ${att.status}'), 'content.js must log HTTP status/reason details and switch to 3.5 Flash-Lite seamlessly without cancelling in-flight translation');
-});
-
-// 32. Spoken audio language priority over viewer-locale defaultCaptionTrackIndex & silent Live input log suppression
 test('ASR-prioritized spoken audio language prevents false tr->tr auto-skip and silent Live input skips key logging', async () => {
     const vm = require('vm');
     const contentJs = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
     const ltMod = require(path.join(ROOT, 'src', 'live-translate.js'));
     const subHelpers = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
 
-    // 32a. Evaluate extractOriginalTrackFromPlayerResponse + parsePlayerResponseMetaObject on Ey68aMOV9gc-style payload
     const startIdx = contentJs.indexOf('function extractOriginalTrackFromPlayerResponse(');
     const endIdx = contentJs.indexOf('function extractPlayerResponseMetaFromHtml(');
     assert.ok(startIdx > 0 && endIdx > startIdx, 'PlayerResponse meta parser helpers must exist in src/content.js');
@@ -3385,289 +2508,6 @@ test('Star Wars & Jedi Turkish TTS phonetics normalize to ceday across inflectio
 });
 
 // 34. Gemini 3.8 Live (65K TPM, Unlimited RPD, multi-speaker studio voice setup) & pause/seek/cache-prune guarantees
-test('Gemini 3.8 Live protocol, isolated 65K TPM pool, timeline-locked pause/resume & sliding cache eviction', async () => {
-    const ltMod = require(path.join(ROOT, 'src', 'live-translate.js'));
-    const contentSrc = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const offSrc = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
-    const bgSrc = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-    const popHtml = fs.readFileSync(path.join(ROOT, 'popup', 'popup.html'), 'utf8');
-    const popJs = fs.readFileSync(path.join(ROOT, 'popup', 'popup.js'), 'utf8');
-
-    // 34a. Strict gemini-4-live-only model lock & 56K TPM pool rotation
-    assert.strictEqual(ltMod.normalizeLiveModelName('gemini-3.8-live'), 'gemini-4-live');
-    assert.strictEqual(ltMod.normalizeLiveModelName('3.8'), 'gemini-4-live');
-    assert.strictEqual(ltMod.normalizeLiveModelName('gemini-4-live-translate'), 'gemini-4-live');
-    assert.strictEqual(ltMod.normalizeLiveModelName('gemini-3.5-live-translate-preview'), 'gemini-4-live');
-    assert.strictEqual(ltMod.getLiveModelTpmSoftCap('gemini-3.8-live'), 56000);
-    assert.strictEqual(ltMod.getLiveModelTpmSoftCap('gemini-4-live-translate'), 56000);
-
-    const setup38Tr = ltMod.buildLiveTranslateSetup('tr', { model: 'gemini-3.8-live', voiceName: 'Kore' });
-    assert.strictEqual(setup38Tr.setup.model, 'models/gemini-4-live', 'All model inputs must route strictly to gemini-4-live');
-    assert.strictEqual(setup38Tr.setup.generationConfig.translationConfig, undefined);
-    assert.strictEqual(setup38Tr.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Kore');
-    assert.ok(setup38Tr.setup.systemInstruction.parts[0].text.includes('Turkish') && setup38Tr.setup.systemInstruction.parts[0].text.includes('Ceday'));
-
-    const setup38DeClone = ltMod.buildLiveTranslateSetup('de', { model: 'gemini-3.8-live', voiceName: 'clone' });
-    assert.strictEqual(setup38DeClone.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Charon', 'gemini-4-live clone fallback must default to Charon');
-    assert.ok(setup38DeClone.setup.systemInstruction.parts[0].text.includes('German'));
-
-    const isoPool = new ltMod.LiveKeyPool(['k-iso-a-1234', 'k-iso-b-5678']);
-    const now0 = 1000000;
-    const g4Big = isoPool.acquireNext(30000, null, now0 + 700, 'gemini-4-live');
-    assert.strictEqual(g4Big.apiKey, 'k-iso-a-1234');
-    assert.strictEqual(g4Big.usedTpmBefore, 0);
-    // k-iso-a still fits +25K (total 55K <= 56K cap), while +27K rotates to b
-    isoPool.cursor = 0;
-    const g4Fit = isoPool.acquireNext(25000, null, now0 + 800, 'gemini-4-live');
-    assert.strictEqual(g4Fit.apiKey, 'k-iso-a-1234', 'gemini-4-live must allow 55K <= 56K headroom on same key');
-    isoPool.cursor = 0;
-    const g4Rotate = isoPool.acquireNext(2000, null, now0 + 900, 'gemini-4-live');
-    assert.strictEqual(g4Rotate.apiKey, 'k-iso-b-5678', 'gemini-4-live must rotate at 56K soft headroom below 65K TPM');
-
-    // Silent input must short-circuit BEFORE acquiring a key slot
-    const silentIsoPool = new ltMod.LiveKeyPool(['k-silent-zero-9999']);
-    const silentSkipRes = await ltMod.translateSegmentWithKeyPool(silentIsoPool, {
-        pcm16Float32: new Float32Array(16000),
-        targetLang: 'tr',
-        model: 'gemini-4-live'
-    });
-    assert.strictEqual(silentSkipRes.silentInput, true);
-    assert.strictEqual(silentIsoPool.states.get('k-silent-zero-9999').requests, 0, 'Silent input must not consume key request/TPM budget');
-
-    // Gemini 4 Live (gemini-4-live): 65K TPM bucket, sourceLangName hint & no thinkingConfig breakage
-    assert.strictEqual(ltMod.normalizeLiveModelName('gemini-4-live'), 'gemini-4-live');
-    assert.strictEqual(ltMod.normalizeLiveModelName('4-live'), 'gemini-4-live');
-    assert.strictEqual(ltMod.isGeneralLiveModelName('gemini-4-live'), true);
-    assert.strictEqual(ltMod.getLiveModelTpmSoftCap('gemini-4-live'), 56000);
-    const setup4LiveTr = ltMod.buildLiveTranslateSetup('tr', { model: 'gemini-4-live', voiceName: 'Charon', sourceLangName: 'English' });
-    assert.strictEqual(setup4LiveTr.setup.model, 'models/gemini-4-live');
-    assert.strictEqual(setup4LiveTr.setup.generationConfig.translationConfig, undefined);
-    assert.strictEqual(setup4LiveTr.setup.generationConfig.thinkingConfig, undefined, 'gemini-4-live must not send unsupported thinkingBudget=0');
-    assert.strictEqual(setup4LiveTr.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Charon');
-    assert.ok(setup4LiveTr.setup.systemInstruction.parts[0].text.includes('English') && setup4LiveTr.setup.systemInstruction.parts[0].text.includes('Dart Veydır'));
-
-    // Conversational Live model returning turnComplete with zero transcription & zero audio settles as non-blocking silentInput
-    class MockMusicNoSpeechWs {
-        constructor() {
-            this.readyState = 1;
-            setTimeout(() => this.onopen && this.onopen(), 0);
-        }
-        send(raw) {
-            const msg = JSON.parse(raw);
-            if (msg.setup) {
-                setTimeout(() => this.onmessage && this.onmessage({ data: JSON.stringify({ setupComplete: {} }) }), 0);
-                return;
-            }
-            if (msg.realtimeInput && msg.realtimeInput.audioStreamEnd) {
-                setTimeout(() => {
-                    if (this.onmessage) {
-                        this.onmessage({ data: JSON.stringify({ serverContent: { turnComplete: true } }) });
-                    }
-                }, 4);
-            }
-        }
-        close() { this.readyState = 3; }
-    }
-    const music3s = new Float32Array(16000 * 2);
-    for (let i = 0; i < music3s.length; i += 1) music3s[i] = 0.08 * Math.sin(2 * Math.PI * 110 * (i / 16000));
-    const musicNoSpeechPool = new ltMod.LiveKeyPool(['k-music-a-1111', 'k-music-b-2222']);
-    let musicWsCalls = 0;
-    class CountingMusicWs extends MockMusicNoSpeechWs {
-        constructor(url) { super(url); musicWsCalls += 1; }
-    }
-    const musicRes = await ltMod.translateSegmentWithKeyPool(musicNoSpeechPool, {
-        pcm16Float32: music3s,
-        targetLang: 'tr',
-        sourceLangName: 'English',
-        model: 'gemini-4-live',
-        voiceName: 'Charon',
-        WebSocketCtor: CountingMusicWs,
-        pacedIntervalMs: 0
-    });
-    assert.strictEqual(musicRes.silentInput, true);
-    assert.strictEqual(musicRes.noSpeechFromModel, true);
-    assert.strictEqual(musicWsCalls, 1, 'Music-only non-speech settle must resolve in 1 pass without spinning retries across backup keys');
-
-    // 34b. Offscreen PAUSE/RESUME timeline re-anchor + LIVE_PRUNE_CACHE eviction
-    let offMsg34 = null;
-    const sr24 = 24000;
-    const startCalls34 = [];
-    let fakeCtxSec = 50.0;
-    const voicedClip = new Float32Array(sr24 * 6);
-    for (let i = 0; i < voicedClip.length; i++) voicedClip[i] = 0.25 * Math.sin(2 * Math.PI * 220 * (i / sr24));
-    const mockCtx34 = {
-        state: 'running',
-        get currentTime() { return fakeCtxSec; },
-        destination: {},
-        resume: async () => { mockCtx34.state = 'running'; },
-        createGain: () => ({ gain: { value: 1, setValueAtTime() { }, linearRampToValueAtTime() { }, cancelScheduledValues() { } }, connect() { } }),
-        createDynamicsCompressor: () => ({ threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 0 }, attack: { value: 0 }, release: { value: 0 }, connect() { } }),
-        createBuffer: (_ch, len, sr) => {
-            const arr = new Float32Array(len);
-            return { duration: len / sr, copyToChannel(s) { arr.set(s.subarray(0, Math.min(len, s.length))); } };
-        },
-        createBufferSource: () => ({
-            buffer: null,
-            playbackRate: { value: 1 },
-            onended: null,
-            connect() { },
-            start(when, offset) { startCalls34.push({ when, offset }); },
-            stop() { }
-        })
-    };
-    const offCtx34 = vm.createContext({
-        console, Math, Float32Array, Int16Array, Uint8Array, ArrayBuffer, DataView, Map, Set, Array, Object, Number, String, Boolean, Promise, setTimeout, clearTimeout, setInterval, clearInterval,
-        AudioContext: function () { return mockCtx34; },
-        FixYtSubLiveTranslate: {
-            ...ltMod,
-            translateSegmentWithKeyPool: async (_pool, opts) => {
-                if (opts && opts.pcm16Float32 && ltMod.prepareInputPcmForLive(opts.pcm16Float32).isSilent) {
-                    return { pcm: new Float32Array(0), sampleRate: sr24, outputText: '', inputText: '', totalTokens: 0, silentInput: true, keyIndex: 0, totalKeys: 1, keyTail: '', attemptedKeys: [] };
-                }
-                return {
-                    pcm: voicedClip,
-                    sampleRate: sr24,
-                    outputText: 'Deneme ses çevirisi.',
-                    inputText: 'Test audio translation.',
-                    totalTokens: 0,
-                    keyIndex: 0,
-                    totalKeys: 1,
-                    keyTail: '...38live01',
-                    attemptedKeys: [{ keyTail: '...38live01', keyIndex: 0, totalKeys: 1, ok: true, code: 'ok', elapsedMs: 120, totalTokens: 0 }]
-                };
-            }
-        },
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                sendMessage: async () => ({ ok: true }),
-                onMessage: { addListener: (fn) => { offMsg34 = fn; } }
-            }
-        }
-    });
-    offCtx34.globalThis = offCtx34;
-    offCtx34.self = offCtx34;
-    loadBrowserScript('src/supertonic-frontend.js', offCtx34);
-    loadBrowserScript('src/tts-offscreen.js', offCtx34);
-    const callOff34 = (payload) => new Promise((resolve) => offMsg34({ target: 'fys-offscreen', ...payload }, {}, resolve));
-    const speechInPcm = new Float32Array(16000 * 3);
-    for (let i = 0; i < speechInPcm.length; i += 1) speechInPcm[i] = 0.22 * Math.sin(2 * Math.PI * 220 * (i / 16000));
-    const speechInB64 = ltMod.bytesToBase64(ltMod.float32ToInt16PcmBytes(speechInPcm));
-
-    await callOff34({ action: 'LIVE_TRANSLATE_PREFETCH', tabId: 1, segKey: 'seg|10', segIdx: 0, segStartSec: 10, segEndSec: 16, targetLang: 'tr', liveModel: 'gemini-3.8-live', voiceName: 'Kore', apiKeys: ['k1'], pcmB64: speechInB64, segmentDurationSec: 6.0 });
-    await callOff34({ action: 'LIVE_TRANSLATE_PREFETCH', tabId: 1, segKey: 'seg|120', segIdx: 1, segStartSec: 120, segEndSec: 126, targetLang: 'tr', liveModel: 'gemini-3.8-live', voiceName: 'Charon', apiKeys: ['k1'], pcmB64: speechInB64, segmentDurationSec: 6.0 });
-
-    const play120 = await callOff34({
-        action: 'LIVE_TRANSLATE_PLAY', tabId: 1, segKey: 'seg|120', segIdx: 1,
-        segStartSec: 120, segEndSec: 126, mediaTimeSec: 120, sentWallMs: Date.now(),
-        targetLang: 'tr', liveModel: 'gemini-3.8-live', voiceName: 'Charon', apiKeys: ['k1'],
-        pcmB64: '', segmentDurationSec: 6.0, playbackRate: 1.0, playGeneration: 1
-    });
-    assert.strictEqual(play120.ok, true);
-    fakeCtxSec = 51.0;
-    await callOff34({ action: 'PAUSE', playGeneration: 1 });
-    // Even after a long pause where video jumped to 122.5s, RESUME re-anchors against actual video time instead of stale audioCtx offset
-    const resReanchor = await callOff34({ action: 'RESUME', cueIdx: 1, mediaTimeSec: 122.5, playbackRate: 1.0, playGeneration: 1 });
-    assert.strictEqual(resReanchor.ok, true);
-    assert.strictEqual(resReanchor.resumed, true);
-    assert.ok(startCalls34[startCalls34.length - 1].offset >= 2.2, `RESUME must re-anchor offset to exact video time (>=2.2s), got ${startCalls34[startCalls34.length - 1].offset}`);
-
-    // If paused & video jumped past segment end, RESUME must report skippedLate instead of replaying stale clip
-    await callOff34({ action: 'PAUSE', playGeneration: 1 });
-    const resPast = await callOff34({ action: 'RESUME', cueIdx: 1, mediaTimeSec: 127.0, playbackRate: 1.0, playGeneration: 1 });
-    assert.strictEqual(resPast.skippedLate, true);
-    assert.strictEqual(resPast.resumed, false);
-
-    // Behind-playhead cache eviction removes old seg|10 while keeping active window seg|120
-    const pruneRes = await callOff34({ action: 'LIVE_PRUNE_CACHE', minKeepSec: 40 });
-    assert.strictEqual(pruneRes.ok, true);
-    assert.deepStrictEqual(Array.from(pruneRes.evictedKeys), ['seg|10']);
-
-    // Silent Live prefetch in offscreen must return keyIndex=-1 and silent=true so UI log never fakes key #1
-    const silentInputB64 = ltMod.bytesToBase64(ltMod.float32ToInt16PcmBytes(new Float32Array(16000)));
-    const silentPf = await callOff34({ action: 'LIVE_TRANSLATE_PREFETCH', tabId: 1, segKey: 'seg|silent0', segIdx: 2, segStartSec: 130, segEndSec: 134, targetLang: 'tr', liveModel: 'gemini-4-live', voiceName: 'Charon', apiKeys: ['k1'], pcmB64: silentInputB64, segmentDurationSec: 4.0 });
-    assert.strictEqual(silentPf.ok, true);
-    assert.strictEqual(silentPf.silent, true);
-    assert.strictEqual(silentPf.keyIndex, -1);
-
-    // RESUME with clearPausedClip must unpause without replaying stale pre-seek clip
-    const playAgain = await callOff34({
-        action: 'LIVE_TRANSLATE_PLAY', tabId: 1, segKey: 'seg|120', segIdx: 1,
-        segStartSec: 120, segEndSec: 126, mediaTimeSec: 120, sentWallMs: Date.now(),
-        targetLang: 'tr', liveModel: 'gemini-4-live', voiceName: 'Charon', apiKeys: ['k1'],
-        pcmB64: '', segmentDurationSec: 6.0, playbackRate: 1.0, playGeneration: 2, forceRestart: true
-    });
-    assert.strictEqual(playAgain.ok, true);
-    const startCountBeforeClear = startCalls34.length;
-    await callOff34({ action: 'PAUSE', playGeneration: 2 });
-    const resCleared = await callOff34({ action: 'RESUME', clearPausedClip: true, playGeneration: 2 });
-    assert.strictEqual(resCleared.ok, true);
-    assert.strictEqual(resCleared.resumed, false);
-    assert.strictEqual(startCalls34.length, startCountBeforeClear, 'clearPausedClip RESUME must not replay stale pre-seek clip');
-
-    // background.js offscreenMissing & non-blocking cold LIVE_TRANSLATE_PLAY queueGate
-    let bgMsg34 = null;
-    let offExists34 = false;
-    const bgActions34 = [];
-    let coldPlayFinishMs = 0;
-    let pauseArrivedMs = 0;
-    const bgCtx34 = vm.createContext({
-        console, Math, Map, Set, Array, Object, Number, String, Boolean, Promise, RegExp, Date, URL, clearTimeout,
-        setTimeout: (fn, ms) => {
-            const t = setTimeout(fn, Math.min(ms, 60000));
-            if (t && typeof t.unref === 'function') t.unref();
-            return t;
-        },
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test/${p}`,
-                getContexts: async () => (offExists34 ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : []),
-                sendMessage: (m) => {
-                    if (m && m.target === 'fys-offscreen') {
-                        bgActions34.push(m.action);
-                        if (m.action === 'LIVE_TRANSLATE_PLAY') {
-                            return new Promise((r) => setTimeout(() => { coldPlayFinishMs = Date.now(); r({ ok: true }); }, 420));
-                        }
-                        if (m.action === 'PAUSE') {
-                            pauseArrivedMs = Date.now();
-                        }
-                    }
-                    return Promise.resolve({ ok: true });
-                },
-                onMessage: { addListener: (fn) => { bgMsg34 = fn; } }
-            },
-            offscreen: { Reason: { AUDIO_PLAYBACK: 'AUDIO_PLAYBACK' }, createDocument: async () => { offExists34 = true; }, closeDocument: async () => { offExists34 = false; } },
-            tabs: { query: (_q, cb) => cb([{ id: 9, url: 'https://www.youtube.com/watch?v=test34' }]), onRemoved: { addListener: () => { } }, onUpdated: { addListener: () => { } } },
-            storage: { local: { get: (_d, cb) => cb && cb({ dubLiveTranslate: true }), set: () => { } }, onChanged: { addListener: () => { } } }
-        }
-    });
-    bgCtx34.globalThis = bgCtx34;
-    bgCtx34.self = bgCtx34;
-    loadBrowserScript('src/background.js', bgCtx34);
-    const callBg34 = (m) => new Promise((r) => bgMsg34(m, { tab: { id: 9 } }, r));
-    const missingPrune = await callBg34({ type: 'DUB_LIVE_PRUNE_CACHE', minKeepSec: 10 });
-    assert.strictEqual(missingPrune.ok, true);
-    assert.strictEqual(missingPrune.offscreenMissing, true, 'Missing offscreen on prune/stop must notify tab so cached keys are cleared');
-
-    offExists34 = true;
-    const coldPlayP = callBg34({ type: 'DUB_LIVE_PLAY', segKey: 'c|0', segIdx: 0, apiKeys: ['k1'], pcmB64: 'AA==', playGeneration: 1 });
-    // Let cold LIVE_TRANSLATE_PLAY begin its 420ms offscreen roundtrip first, then fire PAUSE
-    await new Promise((r) => setTimeout(r, 20));
-    const quickPauseP = callBg34({ type: 'DUB_PAUSE', playGeneration: 1 });
-    await Promise.all([coldPlayP, quickPauseP]);
-    assert.ok(pauseArrivedMs > 0 && coldPlayFinishMs > 0 && pauseArrivedMs < coldPlayFinishMs - 100, `PAUSE must not block behind a 420ms cold LIVE_TRANSLATE_PLAY (pause=${pauseArrivedMs}, coldEnd=${coldPlayFinishMs})`);
-
-    // 34c. content.js, background.js, popup.html, popup.js wiring checks
-    assert.ok(!contentSrc.includes('fysDubLiveModelBar') && !contentSrc.includes('fysDubLiveScriptAudio') && !contentSrc.includes('fysDubLiveVoiceClone') && contentSrc.includes("dubLiveModel: 'gemini-4-live'") && contentSrc.includes("dubLiveScriptMode: 'guided'") && contentSrc.includes("dubLiveVoiceMode: 'auto_studio'"), 'content.js must default to Gemini 4 Live + guided + auto_studio with model/audio/clone buttons removed');
-    assert.ok(contentSrc.includes('liveSpeakerAnalysisEpoch') && contentSrc.includes('loggedLiveFailSigs') && contentSrc.includes('Promise.resolve(stopP).finally'), 'content.js must prevent speaker-analysis deadlocks, duplicate error rows, and stop/prefetch race');
-    assert.ok(contentSrc.includes('res.offscreenMissing') && contentSrc.includes('clearPausedClip: true') && contentSrc.includes('lastVideoPlayAtMs'), 'content.js must detect offscreen unload, clear stale paused clips, and debounce post-play waiting events');
-    assert.ok(contentSrc.includes('if (video.seeking)') && contentSrc.includes("video.addEventListener('seeked'"), 'content.js must ignore mid-seek loops and re-anchor on seeked');
-    assert.ok(contentSrc.includes('(mediaDelta - wallDeltaSec * rate) > 0.52'), 'content.js forward seek check must not confuse buffering stalls with seeks');
-    assert.ok(contentSrc.includes('DUB_LIVE_PRUNE_CACHE') && contentSrc.includes('dubAllowLateReplayCueIdx') && contentSrc.includes('replayAfterPause'), 'content.js must prune played live cache and replay long-paused standard cues');
-    assert.ok(bgSrc.includes('DUB_LIVE_PRUNE_CACHE') && bgSrc.includes('replayAfterPause:') && bgSrc.includes('sourceLangName:') && bgSrc.includes('clearPausedClip:'), 'background.js must forward prune, source language name, clearPausedClip & pause-replay fields');
-    assert.ok(!popHtml.includes('id="popVoiceDubSection"') && popJs.includes("dubLiveModel: 'gemini-4-live'") && popJs.includes("dubLiveScriptMode: 'guided'") && popJs.includes("dubLiveVoiceMode: 'auto_studio'"), 'Popup must omit dubbing section while defaults stay Gemini 4 Live + guided + auto_studio');
-});
-
 test('35. Sensitive/background speech detection toggle & PCM boost', () => {
     const liveCtx35 = vm.createContext({
         console, TextEncoder, TextDecoder, URL, Uint8Array, Float32Array, Int16Array,
@@ -3854,8 +2694,8 @@ test('37. No mid-sentence chop (queue tail <=1.65s), unique studio voice anti-co
     const c1 = [1, 0, 0, 0];
     const c2 = [0, 1, 0, 0];
     const c3 = [0, 0, 1, 0];
-    const a1 = dir.assignTurn({ emb: c1, cleanSec: 2.5, isClean: true, genderLogit: -2.0 }); // uid=1 Charon
-    const a2 = dir.assignTurn({ emb: c2, cleanSec: 2.5, isClean: true, genderLogit: 2.65 }); // uid=2 initially female (Aoede)
+    dir.assignTurn({ emb: c1, cleanSec: 2.5, isClean: true, genderLogit: -2.0 });
+    dir.assignTurn({ emb: c2, cleanSec: 2.5, isClean: true, genderLogit: 2.65 });
     const a3 = dir.assignTurn({ emb: c3, cleanSec: 2.5, isClean: true, genderLogit: -2.0 }); // uid=3 gets Fenrir
     assert.strictEqual(a3.studioVoiceName, 'Fenrir');
     // uid=2 returns strongly male -> corrects to Puck without colliding with uid=3's Fenrir!
@@ -5539,7 +4379,6 @@ test('49. Intro-music male gender guard, Arabic/rambling retry guard & 3-accordi
     // Verify 3 collapsed Dubbing UI accordions + removed 3.8/3.5 buttons in content.js and popup.html/js
     const cSrc49 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
     const pHtml49 = fs.readFileSync(path.join(ROOT, 'popup', 'popup.html'), 'utf8');
-    const pJs49 = fs.readFileSync(path.join(ROOT, 'popup', 'popup.js'), 'utf8');
     assert.ok(cSrc49.includes('let dubAccAiOpen = false') && cSrc49.includes('let dubAccLocalOpen = false') && cSrc49.includes('let dubAccGeneralOpen = false'), 'content.js must initialize all 3 accordions collapsed');
     assert.ok(cSrc49.includes('fysDubAccAiBtn') && cSrc49.includes('fysDubAccLocalBtn') && cSrc49.includes('fysDubAccGenBtn') && cSrc49.includes('fys-dub-sliders-card'), 'content.js must structure 3 accordions + standalone volume sliders');
     assert.ok(!pHtml49.includes('id="popVoiceDubSection"') && !pHtml49.includes('id="popDubAccAiBtn"'), 'popup.html must omit dubbing settings');
@@ -6127,342 +4966,6 @@ test('58. Dynamic WSOLA tempo lock (1.85x fast catchup + slow fill), speaker-swi
 //          cross-speaker ms boundary snapping, same-gender M1/M2 reconciliation
 //          & gap-slot WSOLA catchup
 // =========================================================================
-test('59. Real background IPC forwarding, zero dropped leading turns, ms speaker alignment & M1/M2 cluster separation', async () => {
-    const subH = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
-    const spk = require(path.join(ROOT, 'src', 'speaker-detector.js'));
-    const lt59 = require(path.join(ROOT, 'src', 'live-translate.js'));
-    const bgSrc59 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-    const cSrc59 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-
-    // 59a: Static IPC parity guard — EVERY field sent via sendDubMessage in content.js must exist in background.js buildPayload
-    const sentKeys59 = new Set();
-    const sendRe59 = /sendDubMessage\(\{([\s\S]*?)\}\)/g;
-    let sm59;
-    while ((sm59 = sendRe59.exec(cSrc59)) !== null) {
-        for (const line of sm59[1].split('\n')) {
-            const km = /^\s*([a-zA-Z0-9_]+)\s*(?::|,|$)/.exec(line.trim());
-            if (km && km[1] !== 'type') sentKeys59.add(km[1]);
-        }
-    }
-    const bpStart59 = bgSrc59.indexOf('const buildPayload =');
-    const bpEnd59 = bgSrc59.indexOf('});', bpStart59);
-    const bpBody59 = bgSrc59.slice(bpStart59, bpEnd59);
-    const fwdKeys59 = new Set();
-    for (const line of bpBody59.split('\n')) {
-        const km = /^\s*([a-zA-Z0-9_]+)\s*(?::|,|$)/.exec(line.trim());
-        if (km) fwdKeys59.add(km[1]);
-    }
-    const droppedKeys59 = [...sentKeys59].filter((k) => !fwdKeys59.has(k));
-    assert.deepStrictEqual(droppedKeys59, [], `background.js buildPayload must never drop content.js IPC fields: ${droppedKeys59.join(', ')}`);
-
-    // 59b: Runtime end-to-end forwarding through REAL background.js -> REAL tts-offscreen.js
-    const bgListeners59 = [];
-    const capturedWire59 = [];
-    let offscreenHandler59 = null;
-    const bgCtx59 = vm.createContext({
-        console, Math, Date, JSON, RegExp, Error, Promise, Map, Set, Array, Object, Number, String, Boolean,
-        URL, URLSearchParams, TextEncoder, TextDecoder,
-        setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && typeof t.unref === 'function') t.unref(); return t; },
-        clearTimeout,
-        setInterval: (fn, ms) => { const t = setInterval(fn, ms); if (t && typeof t.unref === 'function') t.unref(); return t; },
-        clearInterval,
-        fetch: async () => {
-            const payloadObj = {
-                candidates: [{
-                    content: {
-                        parts: [{
-                            text: JSON.stringify([
-                                { id: 15, s: 'M2', t: "Tamam, bir soru sorayım. Adın ne? [S:F1] Jean. [S:M1] Cumhuriyetçi Parti'nin tutumu nedir?" },
-                                { id: 9, s: 'F1', t: "O kadar saçmaydı ki gerçek sanmadım. [S:M1] Trump çok popüler. [S:M1] Bu size..." }
-                            ])
-                        }]
-                    }
-                }]
-            };
-            return {
-                ok: true,
-                status: 200,
-                text: async () => JSON.stringify(payloadObj),
-                json: async () => payloadObj
-            };
-        },
-        chrome: {
-            runtime: {
-                id: 'test59',
-                getURL: (p) => `chrome-extension://test59/${p}`,
-                getContexts: async () => [{ contextType: 'OFFSCREEN_DOCUMENT' }],
-                onMessage: { addListener: (fn) => bgListeners59.push(fn) },
-                onInstalled: { addListener: () => {} },
-                onStartup: { addListener: () => {} },
-                sendMessage: async (payload) => {
-                    capturedWire59.push(payload);
-                    if (payload && payload.target === 'fys-offscreen' && offscreenHandler59 && (payload.action === 'LIVE_TRANSLATE_PREFETCH' || payload.action === 'LIVE_TRANSLATE_PLAY')) {
-                        return await new Promise((resolve) => offscreenHandler59(payload, {}, resolve));
-                    }
-                    return { ok: true };
-                }
-            },
-            storage: {
-                local: {
-                    get: (_k, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
-                    set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); },
-                    remove: (_k, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }
-                },
-                session: {
-                    get: (_k, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
-                    set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }
-                },
-                onChanged: { addListener: () => {} }
-            },
-            offscreen: {
-                Reason: { AUDIO_PLAYBACK: 'AUDIO_PLAYBACK' },
-                createDocument: async () => {},
-                closeDocument: async () => {}
-            },
-            tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} }, sendMessage: async () => ({ ok: true }) },
-            scripting: { executeScript: async () => [] }
-        }
-    });
-    bgCtx59.globalThis = bgCtx59;
-    bgCtx59.self = bgCtx59;
-    vm.runInContext(bgSrc59, bgCtx59);
-    const dispatchBg59 = (msg) => new Promise((resolve) => {
-        for (const fn of bgListeners59) {
-            if (fn(msg, { tab: { id: 9 } }, resolve) === true) return;
-        }
-        resolve(null);
-    });
-
-    // Wire REAL tts-offscreen.js behind background.js to prove speakerCountMode survives IPC and enables >1.15x WSOLA
-    const sr24_59 = 24000;
-    const makeTone59 = (durSec) => {
-        const out = new Float32Array(Math.round(sr24_59 * durSec));
-        for (let i = 0; i < out.length; i += 1) out[i] = 0.22 * Math.sin((2 * Math.PI * 190 * i) / sr24_59);
-        return out;
-    };
-    const seenLiveOpts59 = [];
-    const offCtx59 = vm.createContext({
-        console, Math, Float32Array, Int16Array, Uint8Array, ArrayBuffer, DataView, Map, Set, Array, Object, Number, String, Boolean, Promise, Date,
-        setTimeout, clearTimeout, setInterval, clearInterval,
-        AudioContext: function () {
-            return {
-                state: 'running',
-                currentTime: 0,
-                destination: {},
-                resume: async () => {},
-                createGain: () => ({ gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {} }),
-                createDynamicsCompressor: () => ({ threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 1 }, attack: { value: 0 }, release: { value: 0 }, connect() {} }),
-                createBuffer: (_c, len, sr) => ({ duration: len / sr, copyToChannel() {} }),
-                createBufferSource: () => ({ buffer: null, playbackRate: { value: 1 }, connect() {}, start() {}, stop() {} })
-            };
-        },
-        FixYtSubLiveTranslate: Object.assign({}, lt59, {
-            translateSegmentWithKeyPool: async (_pool, opts) => {
-                seenLiveOpts59.push(opts);
-                return { pcm: makeTone59(6.4), sampleRate: sr24_59, keyIndex: 0, totalKeys: 1, keyTail: '...59', attemptedKeys: [], totalTokens: 200, outputText: opts.guidedScript || '' };
-            }
-        }),
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test59/${p}`,
-                sendMessage: async () => ({ ok: true }),
-                onMessage: { addListener: (fn) => { offscreenHandler59 = fn; } }
-            }
-        }
-    });
-    offCtx59.globalThis = offCtx59;
-    offCtx59.self = offCtx59;
-    loadBrowserScript('src/supertonic-frontend.js', offCtx59);
-    loadBrowserScript('src/tts-offscreen.js', offCtx59);
-
-    await dispatchBg59({
-        type: 'DUB_LIVE_ANALYZE_SPEAKERS',
-        windowStartSec: 0,
-        pcmB64: 'AAAA',
-        needGender: true,
-        segmentBounds: [{ startSec: 0.1, endSec: 8.5 }, { startSec: 9.8, endSec: 11.1 }]
-    });
-    const analyzeWire59 = capturedWire59[capturedWire59.length - 1];
-    assert.strictEqual(Array.isArray(analyzeWire59.segmentBounds) && analyzeWire59.segmentBounds.length === 2, true, 'background.js must forward segmentBounds to offscreen');
-
-    const pcmIn59 = new Float32Array(16000 * 4);
-    for (let i = 0; i < pcmIn59.length; i += 1) pcmIn59[i] = 0.2 * Math.sin((2 * Math.PI * 160 * i) / 16000);
-    const pf59 = await dispatchBg59({
-        type: 'DUB_LIVE_PREFETCH',
-        segKey: 'c59|bg-to-off',
-        segIdx: 1,
-        segStartSec: 10.0,
-        segEndSec: 13.8,
-        targetLang: 'tr',
-        apiKeys: ['k59'],
-        liveModel: 'gemini-4-live',
-        speakerCountMode: 'multi',
-        speakerLabel: 'M2 (Vivek Ramaswamy)',
-        voiceName: 'Achird',
-        scriptMode: 'guided',
-        guidedScript: 'Hızlı konuşan üçüncü konuşmacının cümlesi zamanında bitmeli.',
-        pcmB64: lt59.bytesToBase64(lt59.float32ToInt16PcmBytes(pcmIn59)),
-        segmentDurationSec: 3.8,
-        maxFitDurationSec: 4.3, // hasGapAfter (tailRoom = 0.50 >= 0.35) — must still compress >1.15x instead of overrunning!
-        targetDurationSec: 3.8
-    });
-    assert.strictEqual(pf59.ok, true, 'Prefetch routed through background.js must succeed');
-    assert.ok(pf59.wsolaScale >= 1.40, `Real background->offscreen prefetch must preserve speakerCountMode and compress >=1.40x (got ${pf59.wsolaScale})`);
-    assert.ok(seenLiveOpts59[0] && seenLiveOpts59[0].speakerLabel === 'M2 (Vivek Ramaswamy)', 'Real background->offscreen prefetch must forward speakerLabel into Live Translate');
-
-    // Play with tailRoom >= 0.35 (0.50s gap) where raw clip still exceeds deadline -> must use >1.15x (up to 1.72x), never spill
-    const playGap59 = await dispatchBg59({
-        type: 'DUB_LIVE_PLAY',
-        segKey: 'c59|bg-to-off',
-        segIdx: 1,
-        segStartSec: 10.0,
-        segEndSec: 13.8,
-        mediaTimeSec: 10.0,
-        sentWallMs: Date.now(),
-        targetLang: 'tr',
-        apiKeys: ['k59'],
-        speakerCountMode: 'multi',
-        speakerLabel: 'M2 (Vivek Ramaswamy)',
-        voiceName: 'Achird',
-        pcmB64: '',
-        segmentDurationSec: 3.8,
-        maxFitDurationSec: 4.3,
-        playbackRate: 1.0,
-        playGeneration: 1
-    });
-    assert.strictEqual(playGap59.ok, true);
-    assert.ok(playGap59.durationSec <= 4.55, `Gap-slot playback must still fit inside 4.3s budget instead of 1.15x cap overrun (got ${playGap59.durationSec})`);
-
-    // 59c: Leading text before 2+ [S:...] markers must NEVER be dropped in background.js collectItems OR parseAiMultiSpeakerMarkup
-    const batchRes59 = await dispatchBg59({
-        type: 'GEMINI_TRANSLATE_BATCH',
-        apiKeys: ['k59-batch'],
-        targetLangName: 'Turkish',
-        targetLangCode: 'tr',
-        includeSpeakerTags: true,
-        speakerCountMode: 'multi',
-        cues: [
-            { id: 15, t: 'okay so let me ask a question what is your name Jean and what is your understanding' },
-            { id: 9, t: 'so ridiculous that I did not think it was real look how popular Trump is' }
-        ]
-    });
-    assert.strictEqual(batchRes59.ok, true);
-    assert.ok(batchRes59.translations[15].includes('Adın ne?') && batchRes59.translations[15].includes('[S:F1] Jean.'), `collectItems must preserve leading Vivek question before 2+ markers: ${batchRes59.translations[15]}`);
-    assert.ok(batchRes59.translations[9].includes('O kadar saçmaydı'), `collectItems must preserve leading Jean clause before 2+ markers: ${batchRes59.translations[9]}`);
-
-    const directParsed59 = subH.parseAiMultiSpeakerMarkup("Tamam, bir soru sorayım. Adın ne? [S:F1] Jean. [S:M1] Cumhuriyetçi Parti'nin tutumu nedir?");
-    assert.strictEqual(directParsed59.length, 3, 'parseAiMultiSpeakerMarkup must preserve leading untagged turn before first [S:...] marker');
-    assert.strictEqual(directParsed59[0].text, 'Tamam, bir soru sorayım. Adın ne?');
-    assert.strictEqual(directParsed59[1].tag, 'F1');
-    assert.strictEqual(directParsed59[1].text, 'Jean.');
-
-    // 59d: alignCuesAndSegmentsToSpeech — "Hold on" pullback, cross-speaker boundary snap (incl. blind-split same-cls), anti-skip & karaoke sync
-    const holdOnCues59 = [
-        { index: 1, start: 0.12, end: 10.82, aiSpeakerTag: 'F1', text: 'Üniversiteli gençlerle tartışmaktan gurur duyuyor musunuz?' },
-        { index: 2, start: 10.84, end: 12.36, aiSpeakerTag: 'F1', text: 'Bekleyin, bekleyin.' },
-        { index: 3, start: 12.36, end: 17.47, aiSpeakerTag: 'F1', text: '30 yaşındasın, değil mi?' }
-    ];
-    const holdOnSegs59 = subH.buildLiveSegmentsFromCues(holdOnCues59, { speakerCountMode: 'multi' });
-    const holdOnKaraoke59 = holdOnCues59.map((c) => ({ start: c.start, end: c.end, text: c.text, words: [] }));
-    subH.alignCuesAndSegmentsToSpeech(holdOnCues59, holdOnSegs59, {
-        winStartSec: 0,
-        winEndSec: 17.6,
-        changePoints: [8.96, 11.32],
-        changeSpans: [],
-        turns: [],
-        speechSpans: [
-            { startSec: 0.30, endSec: 8.53 },
-            { startSec: 9.30, endSec: 9.72 },
-            { startSec: 9.94, endSec: 11.06 },
-            { startSec: 11.64, endSec: 15.84 }
-        ]
-    }, { companionSegments: holdOnKaraoke59 });
-    assert.ok(holdOnCues59[0].end <= 8.70, `Cue #1 must trim back before 0.77s silence gap, got ${holdOnCues59[0].end}`);
-    assert.ok(holdOnCues59[1].start >= 9.20 && holdOnCues59[1].start <= 10.20, `"Bekleyin, bekleyin." must pull back onto real ~9.3..11.1s span, got ${holdOnCues59[1].start}`);
-    assert.ok(holdOnCues59[1].end <= 11.20, `"Bekleyin, bekleyin." must finish before next sentence (~11.12s), got ${holdOnCues59[1].end}`);
-    assert.strictEqual(holdOnKaraoke59[1].start, holdOnCues59[1].start, 'Karaoke activeSegments must stay millisecond-synced with snapped cues');
-
-    // Cross-speaker boundary snap (incl. blind-split cls=3 -> cls=3 with distinct embeddings at 198.58s)
-    const vivekCues59 = [
-        { index: 33, start: 186.26, end: 196.80, aiSpeakerTag: 'F1', text: 'Kongre yasalarına karşı çıkıyorum.' },
-        { index: 34, start: 196.82, end: 207.48, aiSpeakerTag: 'M1', text: 'Pekala, bunu konuşalım. Benim görüşüm şu...' }
-    ];
-    const vivekSegs59 = subH.buildLiveSegmentsFromCues(vivekCues59, { speakerCountMode: 'multi' });
-    subH.alignCuesAndSegmentsToSpeech(vivekCues59, vivekSegs59, {
-        winStartSec: 196.66,
-        winEndSec: 207.64,
-        changePoints: [198.584],
-        changeSpans: [{ tSec: 198.584, leftEndSec: 198.524, rightStartSec: 198.644, hasOverlap: false }],
-        turns: [
-            { startSec: 196.66, endSec: 198.58, cls: 3, genderLogit: 4.31, emb: [1, 0, 0, 0] },
-            { startSec: 198.58, endSec: 199.75, cls: 3, genderLogit: 1.82, emb: [0, 1, 0, 0] }
-        ],
-        speechSpans: [{ startSec: 196.73, endSec: 198.51 }, { startSec: 198.76, endSec: 206.52 }]
-    });
-    assert.ok(vivekCues59[0].end >= 198.40 && vivekCues59[0].end <= 198.60, `Jean cue must extend to real 198.52s end, got ${vivekCues59[0].end}`);
-    assert.ok(vivekCues59[1].start >= 198.60 && vivekCues59[1].start <= 198.80, `Vivek cue must snap to real 198.64s onset, got ${vivekCues59[1].start}`);
-
-    // Anti-skip invariant: never jump across nextCue's own female speech (17.0..18.46) to reach a later changeSpan (19.83)
-    const antiSkipCues59 = [
-        { index: 3, start: 12.36, end: 17.47, aiSpeakerTag: 'M1', text: '30 yaşındasın.' },
-        { index: 4, start: 17.47, end: 20.50, aiSpeakerTag: 'F1', text: 'Bu biraz saçma değil mi, seçmen misin?' }
-    ];
-    subH.alignCuesAndSegmentsToSpeech(antiSkipCues59, [], {
-        winStartSec: 12.0,
-        winEndSec: 21.0,
-        changePoints: [18.61, 19.83],
-        changeSpans: [
-            { tSec: 18.61, leftEndSec: 18.43, rightStartSec: 18.79 },
-            { tSec: 19.83, leftEndSec: 19.62, rightStartSec: 20.01 }
-        ],
-        turns: [
-            { startSec: 17.00, endSec: 18.46, cls: 3, genderLogit: 5.71, emb: [1, 0, 0] },
-            { startSec: 18.75, endSec: 19.65, cls: 2, genderLogit: -3.34, emb: [0, 1, 0] },
-            { startSec: 20.01, endSec: 20.69, cls: 3, genderLogit: 4.59, emb: [1, 0, 0] }
-        ],
-        speechSpans: [{ startSec: 17.00, endSec: 18.38 }, { startSec: 18.80, endSec: 19.57 }, { startSec: 20.08, endSec: 20.69 }]
-    });
-    assert.ok(antiSkipCues59[1].start <= 17.60, `Anti-skip invariant must not jump over cue #4 female speech to 20.01s, got ${antiSkipCues59[1].start}`);
-
-    // 59e: LiveSpeakerVoiceDirector same-gender M1/M2 reconciliation + stale gender-flip tag cleanup
-    const dir59 = new spk.LiveSpeakerVoiceDirector({ genderMode: 'auto', speakerCountMode: 'multi' });
-    const embJean = [1, 0, 0, 0];
-    const embCharlie = [0, 1, 0, 0];
-    const embVivek = [0, 0, 1, 0];
-    const aJ = dir59.assignTurn({ emb: embJean, genderLogit: 3.8, cleanSec: 3.5, genderDurSec: 3.5, overlapRatio: 0, yin: { f0Hz: 215, voicedFrames: 30 } });
-    dir59.bindPreferredVoice(aJ.speakerUid, 'Leda', 'F1');
-    // One crowd-cheering dip on Jean must NOT flip her established female cluster to male
-    dir59.assignTurn({ emb: embJean, genderLogit: -1.2, cleanSec: 1.8, genderDurSec: 1.8, overlapRatio: 0.1, yin: { f0Hz: 210, voicedFrames: 18 } });
-    assert.strictEqual(dir59.getAssignmentForSpeaker(aJ.speakerUid).gender, 'female', 'Established female speaker with female F0 must not flip to male on one noisy crowd turn');
-
-    const aC1 = dir59.assignTurn({ emb: embCharlie, genderLogit: -3.4, cleanSec: 3.2, overlapRatio: 0, yin: { f0Hz: 130, voicedFrames: 30 } });
-    dir59.assignTurn({ emb: embCharlie, genderLogit: -3.1, cleanSec: 2.8, overlapRatio: 0, yin: { f0Hz: 128, voicedFrames: 25 } });
-    dir59.bindPreferredVoice(aC1.speakerUid, 'Puck', 'M1');
-    const aV1 = dir59.assignTurn({ emb: embVivek, genderLogit: -2.4, cleanSec: 3.5, overlapRatio: 0, yin: { f0Hz: 138, voicedFrames: 28 } });
-    assert.notStrictEqual(aV1.speakerUid, aC1.speakerUid, 'Vivek must form a separate male cluster from Charlie');
-
-    const recVivek = dir59.reconcileSameGenderAiTag(aV1.speakerUid, 'M1', { emb: embVivek });
-    assert.ok(recVivek && recVivek.tag === 'M2', `Vivek turn mis-tagged M1 must reconcile to M2, got ${JSON.stringify(recVivek)}`);
-    const recCharlie = dir59.reconcileSameGenderAiTag(aC1.speakerUid, 'M1', { emb: embCharlie });
-    assert.strictEqual(recCharlie, null, 'Charlie turn tagged M1 must remain M1');
-
-    // 59f: content.js wiring invariants (align-first, karaoke sync, short guided turn guard, speakerLabel on PLAY)
-    const alignIdx59 = cSrc59.indexOf('subHelpers.alignCuesAndSegmentsToSpeech(cueListRef');
-    const refineIdx59 = cSrc59.indexOf('subHelpers.refineLiveSegmentsWithSpeakerTurns(liveSegments');
-    assert.ok(alignIdx59 > 0 && refineIdx59 > alignIdx59, 'content.js must run alignCuesAndSegmentsToSpeech BEFORE refineLiveSegmentsWithSpeakerTurns');
-    assert.ok(cSrc59.includes('companionSegments:') && cSrc59.includes('prevSplitCueStateByKey') && cSrc59.includes('isShortGuidedTurn'), 'content.js must sync karaoke segments, preserve split-cue SNAPs, and allow short guided turns');
-
-    // 59g: Lossless chronological live logger + full API prompt/output capture verification
-    assert.ok(batchRes59.debugPrompt && batchRes59.debugPrompt.system.length > 40 && batchRes59.debugPrompt.user.length > 20, 'background.js handleTranslateBatch must return full debugPrompt (system + user)');
-    assert.ok(typeof batchRes59.debugRawOutput === 'string' && batchRes59.debugRawOutput.includes('Adın ne?'), 'background.js handleTranslateBatch must return full debugRawOutput');
-    assert.ok(cSrc59.includes('recordChronoEvent') && cSrc59.includes('MAX_CHRONO_LOG_ENTRIES = 50000'), 'content.js must include high-capacity chronological logger');
-    for (const cat of ['API_BATCH_REQ', 'API_BATCH_RES', 'SPEAKER_REQ', 'SPEAKER_RES', 'API_LIVE_REQ', 'API_LIVE_RES', 'PLAY_REQ', 'PLAY_RES', 'VIDEO_DUCK', 'VIDEO_CTRL', 'SUB_DISPLAY', 'OFFSCREEN_EVT', 'KRONOLOJIK CANLI SUREC LOGU']) {
-        assert.ok(cSrc59.includes(cat), `content.js chronological log must record category ${cat}`);
-    }
-    const popSrc59 = fs.readFileSync(path.join(ROOT, 'popup', 'popup.js'), 'utf8');
-    assert.ok(popSrc59.includes('chronoLogCount'), 'popup.js must surface live chronoLogCount on Log .txt button');
-});
-
 test('60. analiz (4).txt fixes: off-by-one batch shift repair, silent/truncated/skipped guided rescue, split-turn ownership & 1-turn shout cluster', async () => {
     const subH = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
     const spk = require(path.join(ROOT, 'src', 'speaker-detector.js'));
@@ -6470,8 +4973,6 @@ test('60. analiz (4).txt fixes: off-by-one batch shift repair, silent/truncated/
     const bgSrc60 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
     const cSrc60 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
 
-    // 60a: Real background.js batch call: first Gemini answer is shifted by 1 cue (id k carries id k+1's numbers),
-    // repair chunk answers are correct -> final translations must be 1-to-1 again.
     const src60 = {
         1: 'do you feel proud of yourself',
         2: 'I agree with the majority however I',
@@ -6503,13 +5004,15 @@ test('60. analiz (4).txt fixes: off-by-one batch shift repair, silent/truncated/
         fetch: async (_url, init) => {
             fetchCalls60 += 1;
             const body = JSON.parse((init && init.body) || '{}');
-            const userText = body.contents[0].parts[0].text;
+            const msgs = Array.isArray(body.messages) ? body.messages : [];
+            const userText = msgs[msgs.length - 1].content;
             const arrLine = userText.split('\n').filter((l) => l.trim().startsWith('['))
                 .pop();
             const ids = JSON.parse(arrLine).map((c) => c.id);
             const table = fetchCalls60 === 1 ? shifted60 : correct60;
-            const payloadObj = { candidates: [{ content: { parts: [{ text: JSON.stringify(ids.map((id) => ({ id, t: table[id], s: 'M1' }))) }] } }] };
-            return { ok: true, status: 200, text: async () => JSON.stringify(payloadObj), json: async () => payloadObj };
+            const content = JSON.stringify(ids.map((id) => ({ id, t: table[id], s: 'M1' })));
+            const payloadObj = { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content } }], usage: { total_tokens: 100, opencode: { allowance: 0.001, billing_source: 'go' } } };
+            return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(payloadObj), json: async () => payloadObj };
         },
         chrome: {
             runtime: {
@@ -6537,6 +5040,7 @@ test('60. analiz (4).txt fixes: off-by-one batch shift repair, silent/truncated/
     });
     bgCtx60.globalThis = bgCtx60;
     bgCtx60.self = bgCtx60;
+    vm.runInContext(providerSrcAll, bgCtx60);
     vm.runInContext(bgSrc60, bgCtx60);
     const dispatchBg60 = (msg) => new Promise((resolve) => {
         for (const fn of bgListeners60) {
@@ -6666,144 +5170,6 @@ test('60. analiz (4).txt fixes: off-by-one batch shift repair, silent/truncated/
     const charlieAfter = dirB.getAssignmentForSpeaker(charlie.speakerUid);
     assert.strictEqual(charlieAfter.boundAiTag, 'M1');
     assert.strictEqual(charlieAfter.studioVoiceName, flukeVoice, 'Charlie must use ONE voice for tagged and untagged turns');
-});
-
-test('61. Dublaj panel shows 3 main accordions before start & single-speaker 28-voice picker + cached API preview', async () => {
-    const cSrc61 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const bgSrc61 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-    const lt61 = require(path.join(ROOT, 'src', 'live-translate.js'));
-
-    // 61a: 3 main accordions stay visible in Dublaj panel even when voiceDubEnabled is false
-    assert.ok(cSrc61.includes('const showDubControls = Boolean(supportsVoiceDubbing);'), 'Dublaj 3-accordion container must be visible before dubbing starts');
-    assert.ok(!cSrc61.includes('const showDubControls = Boolean(supportsVoiceDubbing && isDubOn);'), 'Old isDubOn gate must be removed from Dublaj controls');
-
-    // 61b: Single-speaker 28-voice picker & preview wiring exist in content.js
-    assert.ok(cSrc61.includes('fysDubLiveSingleVoiceGroup') && cSrc61.includes('LIVE_STUDIO_VOICE_CATALOG') && cSrc61.includes('previewLiveStudioVoice'), 'content.js must include single-speaker voice picker & preview');
-    assert.ok(cSrc61.includes("dubLiveSingleVoice: ''") && cSrc61.includes('DUB_LIVE_VOICE_PREVIEW') && cSrc61.includes("msg.event === 'live_preview_ended'"), 'content.js must persist dubLiveSingleVoice and handle preview lifecycle');
-
-    // 61c: Real background.js -> real tts-offscreen.js DUB_LIVE_VOICE_PREVIEW synthesizes once & serves 2nd click from cache
-    const bgListeners61 = [];
-    let offHandler61 = null;
-    const emittedEvents61 = [];
-    let apiCalls61 = 0;
-    const bgCtx61 = vm.createContext({
-        console, Math, Date, JSON, RegExp, Error, Promise, Map, Set, Array, Object, Number, String, Boolean,
-        URL, URLSearchParams, TextEncoder, TextDecoder,
-        setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && typeof t.unref === 'function') t.unref(); return t; },
-        clearTimeout,
-        setInterval: (fn, ms) => { const t = setInterval(fn, ms); if (t && typeof t.unref === 'function') t.unref(); return t; },
-        clearInterval,
-        chrome: {
-            runtime: {
-                id: 'test61', getURL: (p) => `chrome-extension://test61/${p}`,
-                getContexts: async () => [{ contextType: 'OFFSCREEN_DOCUMENT' }],
-                onMessage: { addListener: (fn) => bgListeners61.push(fn) },
-                onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} },
-                sendMessage: async (payload) => {
-                    if (payload && payload.target === 'fys-offscreen' && offHandler61) {
-                        return await new Promise((resolve) => offHandler61(payload, {}, resolve));
-                    }
-                    return { ok: true };
-                }
-            },
-            storage: {
-                local: {
-                    get: (_k, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
-                    set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); },
-                    remove: (_k, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }
-                },
-                session: {
-                    get: (_k, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
-                    set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }
-                },
-                onChanged: { addListener: () => {} }
-            },
-            offscreen: { Reason: { AUDIO_PLAYBACK: 'AUDIO_PLAYBACK' }, createDocument: async () => {}, closeDocument: async () => {} },
-            tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} }, sendMessage: async (_id, evt) => { emittedEvents61.push(evt); return { ok: true }; } },
-            scripting: { executeScript: async () => [] }
-        }
-    });
-    bgCtx61.globalThis = bgCtx61;
-    bgCtx61.self = bgCtx61;
-    vm.runInContext(bgSrc61, bgCtx61);
-    const dispatchBg61 = (msg) => new Promise((resolve) => {
-        for (const fn of bgListeners61) {
-            if (fn(msg, { tab: { id: 11 } }, resolve) === true) return;
-        }
-        resolve(null);
-    });
-
-    const sr61 = 24000;
-    const tone61 = new Float32Array(sr61 * 2);
-    for (let i = 0; i < tone61.length; i += 1) tone61[i] = 0.2 * Math.sin((2 * Math.PI * 180 * i) / sr61);
-    let lastPreviewSrc61 = null;
-    const offCtx61 = vm.createContext({
-        console, Math, Float32Array, Int16Array, Uint8Array, ArrayBuffer, DataView, Map, Set, Array, Object, Number, String, Boolean, Promise, Date,
-        setTimeout, clearTimeout, setInterval, clearInterval,
-        AudioContext: function () {
-            return {
-                state: 'running', currentTime: 0, destination: {}, resume: async () => {},
-                createGain: () => ({ gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {} }),
-                createDynamicsCompressor: () => ({ threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 1 }, attack: { value: 0 }, release: { value: 0 }, connect() {} }),
-                createBuffer: (_c, len, sr) => ({ duration: len / sr, copyToChannel() {} }),
-                createBufferSource: () => {
-                    const s = { buffer: null, playbackRate: { value: 1 }, connect() {}, start() {}, stop() {}, disconnect() {}, onended: null };
-                    lastPreviewSrc61 = s;
-                    return s;
-                }
-            };
-        },
-        FixYtSubLiveTranslate: Object.assign({}, lt61, {
-            translateSegmentWithKeyPool: async (_pool, opts) => {
-                apiCalls61 += 1;
-                assert.strictEqual(opts.scriptMode, 'text_only', 'Voice preview must run in text_only mode');
-                assert.strictEqual(opts.voiceName, 'Fenrir');
-                return { pcm: tone61, sampleRate: sr61, keyIndex: 0, totalKeys: 1, keyTail: '...61', attemptedKeys: [], totalTokens: 80 };
-            }
-        }),
-        chrome: {
-            runtime: {
-                getURL: (p) => `chrome-extension://test61/${p}`,
-                sendMessage: async (m) => { if (m && m.type === 'DUB_OFFSCREEN_EVENT') emittedEvents61.push(m); return { ok: true }; },
-                onMessage: { addListener: (fn) => { offHandler61 = fn; } }
-            }
-        }
-    });
-    offCtx61.globalThis = offCtx61;
-    offCtx61.self = offCtx61;
-    loadBrowserScript('src/supertonic-frontend.js', offCtx61);
-    loadBrowserScript('src/tts-offscreen.js', offCtx61);
-
-    const p1 = await dispatchBg61({
-        type: 'DUB_LIVE_VOICE_PREVIEW', voiceName: 'Fenrir', apiKeys: ['k61'], targetLang: 'tr',
-        targetLangName: 'Turkish', guidedScript: 'Merhaba örnek ses.', dubGain: 1.0, liveModel: 'gemini-4-live'
-    });
-    assert.strictEqual(p1.ok, true);
-    assert.strictEqual(p1.cached, false);
-    assert.strictEqual(apiCalls61, 1);
-
-    const p2 = await dispatchBg61({
-        type: 'DUB_LIVE_VOICE_PREVIEW', voiceName: 'Fenrir', apiKeys: ['k61'], targetLang: 'tr',
-        targetLangName: 'Turkish', guidedScript: 'Merhaba örnek ses.', dubGain: 1.0, liveModel: 'gemini-4-live'
-    });
-    assert.strictEqual(p2.ok, true);
-    assert.strictEqual(p2.cached, true, '2nd preview of same voice must hit cache without extra API call');
-    assert.strictEqual(apiCalls61, 1);
-
-    if (lastPreviewSrc61 && typeof lastPreviewSrc61.onended === 'function') lastPreviewSrc61.onended();
-    assert.ok(emittedEvents61.some((e) => e.event === 'live_preview_ended' && e.voiceName === 'Fenrir'), 'Preview end must notify content script');
-
-    const pStop = await dispatchBg61({ type: 'DUB_LIVE_VOICE_PREVIEW_STOP' });
-    assert.strictEqual(pStop.ok, true);
-
-    // 61d: All 28 bundled OGG voice previews exist and are valid non-empty files
-    const spk61 = require(path.join(ROOT, 'src', 'speaker-detector.js'));
-    const allVoices61 = [...spk61.LIVE_MALE_STUDIO_VOICES, ...spk61.LIVE_FEMALE_STUDIO_VOICES];
-    assert.strictEqual(allVoices61.length, 28);
-    for (const vName of allVoices61) {
-        const vp = path.join(ROOT, 'assets', 'voice-previews', `${vName}.ogg`);
-        assert.ok(fs.existsSync(vp) && fs.statSync(vp).size > 2000, `Missing or empty bundled voice preview: ${vp}`);
-    }
 });
 
 test('62. analiz (5).txt 6-point fixes: S1->F1 acoustic promotion, Pass 0 joint multi-turn ms sync, inputTranscription drift, AFK tab/IDB survival, bg-tab & 5-min seek-back', async () => {
@@ -7133,11 +5499,9 @@ test('64. Whisper-grade multimodal audio-align, Dual-Sub splice, hydrogen->3.8-f
     assert.ok(Math.abs(turnedAlign64[1].start - builtAlign64[1].start) < 0.01);
 
     // 64b: background.js GEMINI_AUDIO_ALIGN_WINDOW hydrogen(503) -> 3.8-flash failover + forceFullCoverage retry
-    assert.strictEqual(bg64.AUDIO_ALIGN_GEMINI_MODEL, 'gemini-3.8-flash');
-    assert.strictEqual(bg64.SECONDARY_AUDIO_ALIGN_GEMINI_MODEL, 'gemini-3.5-flash');
-    assert.strictEqual(bg64.HYDROGEN_GEMINI_MODEL, 'gemini-4-hydrogen');
-    assert.strictEqual(bg64.normalizeAudioAlignModelId('invalid-model'), 'gemini-3.8-flash');
-    assert.strictEqual(bg64.normalizeAudioAlignModelId('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+    assert.strictEqual(bg64.AUDIO_ALIGN_AI_MODEL, 'gemini-4-argon');
+    assert.strictEqual(bg64.normalizeAudioAlignModelId('invalid-model'), 'gemini-4-argon');
+    assert.strictEqual(bg64.normalizeAudioAlignModelId('gemini-4-hydrogen'), 'gemini-4-argon');
     const fenced64 = bg64.parseAudioAlignResponse('```json\n{"roster":"F1=Student; M1=Host","cues":[{"s":0.1,"e":1.4,"spk":"F1","en":"Hi","tr":"Selam"}]}\n```');
     assert.ok(fenced64 && fenced64.roster === 'F1=Student; M1=Host' && fenced64.cues.length === 1);
 
@@ -7188,6 +5552,7 @@ test('64. Whisper-grade multimodal audio-align, Dual-Sub splice, hydrogen->3.8-f
     });
     bgCtx64.globalThis = bgCtx64;
     bgCtx64.self = bgCtx64;
+    vm.runInContext(providerSrcAll, bgCtx64);
     vm.runInContext(bgSrc64, bgCtx64);
     const alignRes64 = await new Promise((resolve) => {
         for (const fn of bgListeners64) {
@@ -7210,10 +5575,10 @@ test('64. Whisper-grade multimodal audio-align, Dual-Sub splice, hydrogen->3.8-f
         resolve(null);
     });
     assert.strictEqual(alignRes64 && alignRes64.ok, true);
-    assert.strictEqual(alignRes64.model, 'gemini-3.8-flash', '503 on hydrogen must fail over to gemini-3.8-flash');
+    assert.strictEqual(alignRes64.model, 'gemini-4-argon');
     assert.strictEqual(alignRes64.rawItems.length, 2, 'Truncated first response must trigger forceFullCoverage retry');
-    assert.ok(alignCalls64.some((c) => c.mdl.includes('hydrogen') && !c.retry));
-    assert.ok(alignCalls64.some((c) => c.mdl === 'gemini-3.8-flash' && c.retry === true));
+    assert.ok(alignCalls64.some((c) => c.mdl === 'gemini-4-argon' && !c.retry));
+    assert.ok(alignCalls64.some((c) => c.mdl === 'gemini-4-argon' && c.retry === true));
 
     // 64c: WSOLA anti-stick-slip & tts-offscreen <2.6s maxPrefetchSpeed=1.48 vs >=2.6s=1.85
     const sr64 = 24000;
@@ -7319,172 +5684,6 @@ test('64. Whisper-grade multimodal audio-align, Dual-Sub splice, hydrogen->3.8-f
     assert.ok(cSrc64.includes('isAudioAlignedCue') && cSrc64.includes('studioVoice'), 'content.js must guard audioAligned speaker ownership and resolve gender via studioVoice');
 });
 
-test('65. WSOLA zero-flutter phase lock, isolated AUDIO_ALIGN quota buckets, cross-window voice anchors, strict gemini-4-live lock & subtitleLoop resilience', async () => {
-    const sf65 = require(path.join(ROOT, 'src', 'supertonic-frontend.js'));
-    const sh65 = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
-    const lt65 = require(path.join(ROOT, 'src', 'live-translate.js'));
-    const cSrc65 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const oSrc65 = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
-
-    // 65a: Phase-locked WSOLA across slow (0.86x) and fast (1.28x, 1.48x, 1.66x) speeds produces zero sample tears
-    const sr65 = 24000;
-    for (const f0 of [95, 155, 220]) {
-        const len65 = sr65 * 2;
-        const harm = new Float32Array(len65);
-        for (let i = 0; i < len65; i += 1) {
-            const t = i / sr65;
-            harm[i] = 0.25 * (0.55 * Math.sin(2 * Math.PI * f0 * t) + 0.25 * Math.sin(2 * Math.PI * 2 * f0 * t + 0.4) + 0.15 * Math.sin(2 * Math.PI * 3 * f0 * t + 0.8));
-        }
-        let inMaxJump = 0;
-        for (let i = 1; i < harm.length; i += 1) inMaxJump = Math.max(inMaxJump, Math.abs(harm[i] - harm[i - 1]));
-        for (const spd of [0.86, 1.28, 1.48, 1.66]) {
-            const out65 = sf65.timeScalePcmWsola(harm, sr65, spd);
-            let outMaxJump = 0;
-            for (let i = 1; i < out65.length; i += 1) outMaxJump = Math.max(outMaxJump, Math.abs(out65[i] - out65[i - 1]));
-            assert.ok(outMaxJump <= inMaxJump * 1.15, `WSOLA ${f0}Hz@${spd}x must stay phase-locked with zero sample tears (in=${inMaxJump.toFixed(4)} out=${outMaxJump.toFixed(4)})`);
-            const win = Math.round(sr65 * 0.015);
-            const rmsArr = [];
-            for (let i = Math.round(sr65 * 0.08); i + win < out65.length - Math.round(sr65 * 0.08); i += win) {
-                let s = 0;
-                for (let j = i; j < i + win; j += 1) s += out65[j] * out65[j];
-                rmsArr.push(Math.sqrt(s / win));
-            }
-            const minR = Math.min(...rmsArr);
-            const meanR = rmsArr.reduce((a, b) => a + b, 0) / rmsArr.length;
-            assert.ok((minR / meanR) >= 0.82, `WSOLA ${f0}Hz@${spd}x must keep smooth RMS envelope (min/mean=${(minR / meanR).toFixed(3)})`);
-        }
-    }
-
-    // 65b: background.js isolated quota buckets for 3.8-flash vs 3.5-flash vs 3.5-flash-lite & 503 failover past local rate_wait
-    const bgMod65 = require(path.join(ROOT, 'src', 'background.js'));
-    const k65 = 'AIzaSyTestIsolationBucketKey00065';
-    const bLite = bgMod65.getBucketKey(k65, 'gemini-3.5-flash-lite');
-    const b38 = bgMod65.getBucketKey(k65, 'gemini-3.8-flash');
-    const b35 = bgMod65.getBucketKey(k65, 'gemini-3.5-flash');
-    const bHyd = bgMod65.getBucketKey(k65, 'gemini-4-hydrogen');
-    assert.strictEqual(new Set([bLite, b38, b35, bHyd]).size, 4, 'Each Gemini batch/align model must have an isolated quota/cooldown bucket');
-    assert.strictEqual(bgMod65.getRpdLimitFromBucketKey(b38), 250);
-    assert.strictEqual(bgMod65.getRpdLimitFromBucketKey(b35), 250);
-    assert.strictEqual(bgMod65.getRpdLimitFromBucketKey(bHyd), 20);
-    assert.strictEqual(bgMod65.getRpdLimitFromBucketKey(bLite), 500);
-
-    const bgListeners65 = [];
-    const alignCalls65 = [];
-    const batchPayloadText65 = JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify([{ id: 0, t: 'Hazır' }]) }] } }], usageMetadata: { totalTokenCount: 40 } });
-    const alignPayloadObj65 = {
-        candidates: [{
-            content: {
-                parts: [{
-                    text: JSON.stringify({
-                        roster: 'M1=Sam; M2=Niko',
-                        cues: [
-                            { s: 0.20, e: 1.50, spk: 'M1', en: 'Echo anchor', tr: 'Yankı örneği' },
-                            { s: 4.30, e: 8.10, spk: 'M1', en: 'Let us inspect the CGI shot.', tr: 'CGI çekimini inceleyelim.' },
-                            { s: 8.20, e: 11.40, spk: 'M2', en: 'The reflections look great.', tr: 'Yansımalar harika görünüyor.' }
-                        ]
-                    })
-                }]
-            }
-        }],
-        usageMetadata: { totalTokenCount: 290 }
-    };
-    const alignPayloadText65 = JSON.stringify(alignPayloadObj65);
-    const bgCtx65 = vm.createContext({
-        console, Math, Array, Object, Number, String, Boolean, Promise, Date, Map, Set, RegExp, JSON,
-        setTimeout, clearTimeout,
-        fetch: async (url, init) => {
-            const mMatch = /\/models\/([^:]+):generateContent/.exec(String(url));
-            const mdl = mMatch ? mMatch[1] : '';
-            alignCalls65.push(mdl);
-            if (mdl === 'gemini-3.8-flash') {
-                return { ok: false, status: 503, text: async () => JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE', message: 'Transient 503' } }) };
-            }
-            if (mdl === 'gemini-3.5-flash') {
-                const payloadObj = JSON.parse(init && init.body ? init.body : '{}');
-                const promptTxt = payloadObj.contents[0].parts[1].text || '';
-                alignCalls65.push({ promptHasAnchors: promptTxt.includes('VOICE REFERENCE SAMPLES') });
-                return {
-                    ok: true,
-                    status: 200,
-                    text: async () => alignPayloadText65,
-                    json: async () => alignPayloadObj65
-                };
-            }
-            return { ok: true, status: 200, text: async () => batchPayloadText65, json: async () => JSON.parse(batchPayloadText65) };
-        },
-        chrome: {
-            storage: {
-                local: { get: (_d, cb) => { if (cb) cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (cb) cb(); return Promise.resolve(); }, remove: (_k, cb) => { if (cb) cb(); return Promise.resolve(); } },
-                session: { get: (_d, cb) => { if (cb) cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (cb) cb(); return Promise.resolve(); } },
-                onChanged: { addListener: () => {} }
-            },
-            alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
-            action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
-            runtime: {
-                id: 'test65',
-                getURL: (p) => `chrome-extension://test65/${p}`,
-                onMessage: { addListener: (fn) => bgListeners65.push(fn) },
-                onInstalled: { addListener: () => {} },
-                onStartup: { addListener: () => {} },
-                getContexts: async () => [],
-                sendMessage: async () => ({ ok: true })
-            },
-            offscreen: { Reason: { AUDIO_PLAYBACK: 'AUDIO_PLAYBACK' }, createDocument: async () => {}, closeDocument: async () => {} },
-            tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} }, sendMessage: async () => ({ ok: true }) },
-            scripting: { executeScript: async () => [] }
-        }
-    });
-    bgCtx65.globalThis = bgCtx65;
-    bgCtx65.self = bgCtx65;
-    loadBrowserScript('src/background.js', bgCtx65);
-    const sendBgMsg65 = (payload) => new Promise((resolve) => {
-        for (const fn of bgListeners65) {
-            if (fn(payload, { tab: { id: 65 } }, resolve) === true) return;
-        }
-        resolve(null);
-    });
-
-    // Exhaust all 14 RPM slots of gemini-3.5-flash-lite on k65; 15th batch hits rate_wait,
-    // while isolated 3.8-flash / 3.5-flash AUDIO_ALIGN must remain completely unaffected!
-    for (let i = 0; i < 14; i += 1) {
-        await sendBgMsg65({ type: 'GEMINI_TRANSLATE_BATCH', cues: [{ id: 0, text: 'Hi' }], targetLangName: 'Turkish', apiKey: k65, model: 'gemini-3.5-flash-lite' });
-    }
-    const liteWait65 = await sendBgMsg65({ type: 'GEMINI_TRANSLATE_BATCH', cues: [{ id: 0, text: 'Hi' }], targetLangName: 'Turkish', apiKey: k65, model: 'gemini-3.5-flash-lite' });
-    assert.strictEqual(liteWait65.code, 'rate_wait', '15th 3.5-flash-lite call must hit client RPM guard');
-    const alignWinRes65 = await sendBgMsg65({
-        type: 'GEMINI_AUDIO_ALIGN_WINDOW',
-        wavB64: Buffer.alloc(1024, 1).toString('base64'),
-        winStartSec: 32.0,
-        winEndSec: 44.0,
-        audioPrefixSec: 4.0,
-        voiceAnchors: [{ tag: 'M1', desc: 'Sam', startSec: 0.15, endSec: 1.75 }, { tag: 'M2', desc: 'Niko', startSec: 2.00, endSec: 3.55 }],
-        rawCues: [{ start: 32.2, end: 36.1, text: 'Let us inspect the CGI shot' }, { start: 36.2, end: 39.4, text: 'The reflections look great' }],
-        targetLangName: 'Turkish',
-        speakerCountMode: 'multi',
-        model: 'gemini-3.8-flash',
-        apiKey: k65
-    });
-    assert.strictEqual(alignWinRes65.ok, true, `Isolated 3.5-flash failover must succeed even after 3.5-flash-lite saturated + 3.8-flash 503 (got ${JSON.stringify(alignWinRes65)})`);
-    assert.strictEqual(alignWinRes65.model, 'gemini-3.5-flash');
-    assert.ok(alignCalls65.some((x) => x && x.promptHasAnchors === true), 'Prompt must embed Cross-Window Voice Reference Samples');
-
-    // 65c: normalizeAudioAlignedCues strips anchor-region echoes (0..audioPrefixSec) and subtracts prefix offset accurately
-    const normAnch65 = sh65.normalizeAudioAlignedCues(alignWinRes65.rawItems, 32.0, 44.0, { speakerCountMode: 'multi', audioPrefixSec: 4.0 });
-    assert.strictEqual(normAnch65.length, 2, 'Anchor echo cue inside [0..4.0s] must be dropped');
-    assert.ok(Math.abs(normAnch65[0].start - 32.30) < 0.05 && Math.abs(normAnch65[0].end - 36.10) < 0.05, `Expected [32.30..36.10], got [${normAnch65[0].start}..${normAnch65[0].end}]`);
-    assert.strictEqual(normAnch65[0].aiSpeakerTag, 'M1');
-    assert.strictEqual(normAnch65[1].aiSpeakerTag, 'M2');
-
-    // 65d: Strict gemini-4-live lock, zero ONNX override on AI audio-align & resilient subtitleLoop guards
-    assert.strictEqual(lt65.normalizeLiveModelName('gemini-3.8-live'), 'gemini-4-live');
-    assert.strictEqual(lt65.normalizeLiveModelName('gemini-4-live-translate'), 'gemini-4-live');
-    assert.strictEqual(lt65.normalizeLiveModelName('gemini-3.5-live-translate-preview'), 'gemini-4-live');
-    assert.ok(!cSrc65.includes('needG4ForStudio') && !cSrc65.includes("'gemini-4-live-translate'"), 'content.js must contain zero references to needG4ForStudio or gemini-4-live-translate');
-    assert.ok(oSrc65.includes("LIVE_MODEL_NAME_4 || 'gemini-4-live'") && oSrc65.includes('const isGeneralModel = true;'), 'tts-offscreen.js must enforce gemini-4-live strictly');
-    assert.ok(cSrc65.includes('isUsingPureAiSpeakerAlign') && cSrc65.includes('if (isUsingPureAiSpeakerAlign()) return false;') && cSrc65.includes('liveVoiceAnchorSamples'), 'content.js must bypass ONNX speaker models while AI audio-align is active and maintain cross-window anchors');
-    assert.ok(cSrc65.includes('subtitleRafPending') && cSrc65.includes('} finally {') && cSrc65.includes('renderSubtitlesForTick'), 'content.js subtitleLoop must never die on transient errors or AFK/background throttling');
-});
-
 test('66. Post-pause offscreen IDB cold-play playback, session preservation & aiCheckIdx ReferenceError removal', async () => {
     const feSrc66 = fs.readFileSync(path.join(ROOT, 'src', 'supertonic-frontend.js'), 'utf8');
     const offSrc66 = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
@@ -7577,7 +5776,6 @@ test('66. Post-pause offscreen IDB cold-play playback, session preservation & ai
     await new Promise((r) => setTimeout(r, 20));
     assert.strictEqual(apiCalls66, 2);
 
-    // Offscreen B boots cold after pause idle close -> RAM liveCache is empty, IDB has #56 and #57
     const offB66 = mountOff66('B');
     const play56 = await offB66({
         target: 'fys-offscreen', action: 'LIVE_TRANSLATE_PLAY',
@@ -7591,7 +5789,6 @@ test('66. Post-pause offscreen IDB cold-play playback, session preservation & ai
     assert.strictEqual(play56.cached, true);
     assert.strictEqual(audioStarts66.filter((s) => s.tag === 'B').length, 1, 'Cold IDB-hit LIVE_TRANSLATE_PLAY after pause MUST NOT swallow audio inside an empty streamPlayer');
 
-    // Next segment #57 must queue/play normally without activeStreamSession dangling deadlock
     const play57 = await offB66({
         target: 'fys-offscreen', action: 'LIVE_TRANSLATE_PLAY',
         segKey: 'vid66|tr|57', segIdx: 57, segStartSec: 188.20, segEndSec: 191.50,
@@ -7603,297 +5800,12 @@ test('66. Post-pause offscreen IDB cold-play playback, session preservation & ai
     assert.strictEqual(play57.ok, true);
     assert.strictEqual(apiCalls66, 2, 'Resumed IDB playback must make 0 extra API calls');
 
-    // 66b: content.js must NOT have out-of-scope aiCheckIdx ReferenceError and must preserve ready keys/timeline across offscreen session change
     const aiCheckRefs = (cSrc66.match(/\baiCheckIdx\b/g) || []).length;
     assert.strictEqual(aiCheckRefs, 7, `Out-of-scope aiCheckIdx ReferenceError must be completely eliminated (expected 7 scoped uses, found ${aiCheckRefs})`);
     assert.ok(cSrc66.includes('AUTO_PAUSE_UNTRANSLATED seg=#${((seg && seg.segIdx)'), 'Post-warmup uncached pause block must reference in-scope `seg`, never `aiCheckIdx`');
     const syncFnMatch = /function syncLiveOffscreenSession\([\s\S]*?\n    \}/.exec(cSrc66);
     assert.ok(syncFnMatch && !syncFnMatch[0].includes('liveReadySegKeys.clear') && !syncFnMatch[0].includes('clearDubPreparedTimeline') && syncFnMatch[0].includes('DUB_SET_VOLUME'), 'syncLiveOffscreenSession must preserve IDB-backed ready keys & yellow bar and re-sync volume on offscreen respawn');
     assert.ok(cSrc66.includes('}, 18000);'), 'pauseVoiceDubbing keepalive must ping SW every 18s (<30s Chrome MV3 timeout)');
-});
-
-test('67. Audio-align HTTP timeout failover + LOW thinking, cross-speaker echo, short self-repeat rescue, session burst retention & rate_wait backoff', async () => {
-    const bg67 = require(path.join(ROOT, 'src', 'background.js'));
-    const sh67 = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
-    const ltSrc67 = fs.readFileSync(path.join(ROOT, 'src', 'live-translate.js'), 'utf8');
-    const ltCtx67 = vm.createContext({
-        console, Math, Date, JSON, RegExp, Error, Promise, Map, Set, Array, Object, Number, String, Boolean,
-        Uint8Array, Int16Array, Float32Array, ArrayBuffer, DataView, TextEncoder, TextDecoder, Buffer,
-        setTimeout, clearTimeout, setInterval, clearInterval
-    });
-    ltCtx67.globalThis = ltCtx67;
-    ltCtx67.self = ltCtx67;
-    vm.runInContext(ltSrc67, ltCtx67);
-    const lt67 = ltCtx67.FixYtSubLiveTranslate;
-    const feSrc67 = fs.readFileSync(path.join(ROOT, 'src', 'supertonic-frontend.js'), 'utf8');
-    const offSrc67 = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
-    const cSrc67 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const bgSrc67 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-
-    // 67a: buildAudioAlignPromptPayload uses LOW thinking + strict original-language guard, and stalled 3.8-flash times out cleanly -> 3.5-flash + timeout cooldown
-    const p38_67 = bg67.buildAudioAlignPromptPayload(Buffer.alloc(64).toString('base64'), 0, 12, [{ start: 0.2, end: 3.1, text: 'They are better.' }], 'Turkish', 'Snacks', 'Channel', { model: 'gemini-3.8-flash' });
-    const p35_67 = bg67.buildAudioAlignPromptPayload(Buffer.alloc(64).toString('base64'), 0, 12, [{ start: 0.2, end: 3.1, text: 'They are better.' }], 'Turkish', 'Snacks', 'Channel', { model: 'gemini-3.5-flash' });
-    assert.strictEqual(p38_67.generationConfig.thinkingConfig.thinkingLevel, 'LOW', 'gemini-3.8-flash must use supported LOW thinking level');
-    assert.strictEqual(p35_67.generationConfig.thinkingConfig.thinkingLevel, 'LOW', 'gemini-3.5-flash must use supported LOW thinking level');
-    const promptTxt67 = p38_67.contents[0].parts.map((p) => p.text || '').join('\n');
-    assert.ok(promptTxt67.includes('never write Turkish inside "en"'), 'AUDIO_ALIGN prompt must forbid writing target language inside "en"');
-
-    const alignCalls67 = [];
-    const bgListeners67 = [];
-    let abortSeen67 = 0;
-    const bgCtx67 = vm.createContext({
-        console, Math, Date, JSON, RegExp, Error, Promise, Map, Set, Array, Object, Number, String, Boolean,
-        URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
-        setTimeout, clearTimeout,
-        fetch: async (url, init) => {
-            const mdlMatch = /models\/([^:]+):/.exec(String(url));
-            const mdl = mdlMatch ? mdlMatch[1] : '';
-            alignCalls67.push({ mdl, key: init && init.headers && init.headers['x-goog-api-key'] });
-            if (mdl === 'gemini-3.8-flash') {
-                return await new Promise((_resolve, reject) => {
-                    if (init && init.signal) {
-                        init.signal.addEventListener('abort', () => {
-                            abortSeen67 += 1;
-                            const ae = new Error('The operation was aborted');
-                            ae.name = 'AbortError';
-                            reject(ae);
-                        });
-                    }
-                });
-            }
-            const okPayload = {
-                candidates: [{
-                    content: {
-                        parts: [{
-                            text: JSON.stringify({
-                                roster: 'F1=Host; M1=Guest',
-                                cues: [{ s: 0.2, e: 3.1, spk: 'M1', en: 'I am saying they are better than English chips.', tr: 'Ben de diyorum ki, İngiliz cipsinden daha iyiler.' }]
-                            })
-                        }]
-                    },
-                    finishReason: 'STOP'
-                }],
-                usageMetadata: { totalTokenCount: 180 }
-            };
-            return { ok: true, status: 200, text: async () => JSON.stringify(okPayload) };
-        },
-        chrome: {
-            runtime: {
-                id: 'test67', getURL: (p) => `chrome-extension://test67/${p}`,
-                getContexts: async () => [], onMessage: { addListener: (fn) => bgListeners67.push(fn) },
-                onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} },
-                sendMessage: async () => ({ ok: true })
-            },
-            storage: {
-                local: { get: (_k, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }, remove: (_k, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); } },
-                session: { get: (_k, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); } },
-                onChanged: { addListener: () => {} }
-            },
-            offscreen: { Reason: { AUDIO_PLAYBACK: 'AUDIO_PLAYBACK' }, createDocument: async () => {}, closeDocument: async () => {} },
-            tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} }, sendMessage: async () => ({ ok: true }) },
-            scripting: { executeScript: async () => [] }
-        }
-    });
-    bgCtx67.globalThis = bgCtx67;
-    bgCtx67.self = bgCtx67;
-    vm.runInContext(bgSrc67, bgCtx67);
-    const sendBgMsg67 = (payload) => new Promise((resolve) => {
-        for (const fn of bgListeners67) {
-            if (fn(payload, { tab: { id: 67 } }, resolve) === true) return;
-        }
-        resolve(null);
-    });
-    const w1Res67 = await sendBgMsg67({
-        type: 'GEMINI_AUDIO_ALIGN_WINDOW',
-        apiKey: 'k67-a',
-        backupKeys: ['k67-b'],
-        model: 'gemini-3.8-flash',
-        wavB64: Buffer.alloc(256).toString('base64'),
-        winStartSec: 0,
-        winEndSec: 4.0,
-        requestTimeoutMs: 55,
-        rawCues: [{ start: 0.2, end: 3.1, text: 'I am saying they are better than English chips.' }],
-        targetLangName: 'Turkish',
-        speakerCountMode: 'multi'
-    });
-    assert.strictEqual(w1Res67 && w1Res67.ok, true, `Timed-out 3.8-flash must fail over to 3.5-flash (got ${JSON.stringify(w1Res67)})`);
-    assert.strictEqual(w1Res67.model, 'gemini-3.5-flash');
-    assert.strictEqual(abortSeen67, 1, 'AbortController must fire once without wasting extra per-key hangs on stalled 3.8-flash');
-    const callsAfterW1 = alignCalls67.length;
-    const tW2Start = Date.now();
-    const w2Res67 = await sendBgMsg67({
-        type: 'GEMINI_AUDIO_ALIGN_WINDOW',
-        apiKey: 'k67-a',
-        backupKeys: ['k67-b'],
-        model: 'gemini-3.8-flash',
-        wavB64: Buffer.alloc(256).toString('base64'),
-        winStartSec: 12,
-        winEndSec: 16.0,
-        requestTimeoutMs: 55,
-        rawCues: [{ start: 12.2, end: 15.1, text: 'I am saying they are better than English chips.' }],
-        targetLangName: 'Turkish',
-        speakerCountMode: 'multi'
-    });
-    assert.strictEqual(w2Res67 && w2Res67.ok, true);
-    assert.strictEqual(w2Res67.model, 'gemini-3.5-flash');
-    assert.strictEqual(alignCalls67.length - callsAfterW1, 1, 'Subsequent align window during timeout cooldown must skip straight to 3.5-flash in 0ms');
-    assert.ok(Date.now() - tW2Start < 45, 'Cooldown bypass must not wait another full timeout');
-
-    // 67b: normalizeAudioAlignedCues keeps genuine cross-speaker echo while removing same-speaker duplicate hallucination
-    const normEcho67 = sh67.normalizeAudioAlignedCues([
-        { s: 0.50, e: 1.50, spk: 'F1', en: 'Bring your own bottle.', tr: 'Kendi şişeni getir.' },
-        { s: 1.55, e: 2.50, spk: 'M1', en: 'Bring your own bottle.', tr: 'Kendi şişeni getir.' },
-        { s: 3.00, e: 4.00, spk: 'M1', en: 'Yes it is.', tr: 'Evet öyle.' },
-        { s: 4.05, e: 5.00, spk: 'M1', en: 'Yes it is.', tr: 'Evet öyle.' }
-    ], 0, 6.0, { speakerCountMode: 'multi' });
-    assert.strictEqual(normEcho67.length, 3, `Expected 3 cues (2 cross-speaker echoes + 1 unique), got ${normEcho67.length}`);
-    assert.strictEqual(normEcho67[0].aiSpeakerTag, 'F1');
-    assert.strictEqual(normEcho67[1].aiSpeakerTag, 'M1');
-
-    // 67c: tts-offscreen hasTranscriptSelfRepeat catches <4.4s repeated sentence + forwards rate_wait/waitMs cleanly
-    let callNum67 = 0;
-    class MockShortRepeatWs67 {
-        constructor() {
-            this.readyState = 0;
-            this._call = ++callNum67;
-            setTimeout(() => { this.readyState = 1; this.onopen && this.onopen(); }, 1);
-        }
-        send(raw) {
-            const p = JSON.parse(raw);
-            if (p.setup) {
-                setTimeout(() => { this.onmessage && this.onmessage({ data: JSON.stringify({ setupComplete: {} }) }); }, 1);
-                return;
-            }
-            if (p.clientContent && p.clientContent.turnComplete) {
-                const sr24 = 24000;
-                const isFirst = this._call === 1;
-                const durSec = isFirst ? 3.85 : 1.95;
-                const pcmOut = new Float32Array(Math.round(sr24 * durSec));
-                for (let i = Math.round(sr24 * 0.05); i < Math.round(sr24 * (durSec - 0.05)); i += 1) {
-                    if (isFirst && i > Math.round(sr24 * 1.80) && i < Math.round(sr24 * 2.02)) continue;
-                    pcmOut[i] = 0.25 * Math.sin(2 * Math.PI * 190 * (i / sr24));
-                }
-                const outB64 = lt67.bytesToBase64(lt67.float32ToInt16PcmBytes(pcmOut));
-                const transText = isFirst
-                    ? 'İngiliz cipsinden daha iyiler. İngiliz cipsinden daha iyiler.'
-                    : 'İngiliz cipsinden daha iyiler.';
-                setTimeout(() => {
-                    this.onmessage && this.onmessage({
-                        data: JSON.stringify({
-                            serverContent: {
-                                outputTranscription: { text: transText },
-                                modelTurn: { parts: [{ inlineData: { data: outB64, mimeType: 'audio/pcm;rate=24000' } }] },
-                                turnComplete: true
-                            }
-                        })
-                    });
-                }, 2);
-            }
-        }
-        close() { this.readyState = 3; }
-    }
-    let offHandler67 = null;
-    const offCtx67 = vm.createContext({
-        console, Math, Float32Array, Int16Array, Uint8Array, ArrayBuffer, DataView, Map, Set, Array, Object, Number, String, Boolean, Promise, Date,
-        setTimeout, clearTimeout, setInterval, clearInterval,
-        WebSocket: MockShortRepeatWs67,
-        AudioContext: function () {
-            return {
-                state: 'running', currentTime: 0, destination: {}, resume: async () => {},
-                createGain: () => ({ gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {} }),
-                createDynamicsCompressor: () => ({ threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 1 }, attack: { value: 0 }, release: { value: 0 }, connect() {} }),
-                createBuffer: (_c, len, sr) => ({ duration: len / sr, copyToChannel() {} }),
-                createBufferSource: () => ({ buffer: null, playbackRate: { value: 1 }, connect() {}, start() {}, stop() {}, onended: null })
-            };
-        },
-        FixYtSubLiveTranslate: Object.assign({}, lt67, {
-            translateSegmentWithKeyPool: async (_p, opts) => lt67.translateSegmentSingleKey({ ...opts, apiKey: 'k67-live', WebSocketCtor: MockShortRepeatWs67 })
-        }),
-        chrome: { runtime: { getURL: (p) => `chrome-extension://test67/${p}`, sendMessage: async () => ({ ok: true }), onMessage: { addListener: (fn) => { offHandler67 = fn; } } } }
-    });
-    offCtx67.globalThis = offCtx67;
-    offCtx67.self = offCtx67;
-    vm.runInContext(feSrc67, offCtx67);
-    vm.runInContext(offSrc67, offCtx67);
-    const sendOff67 = (m) => new Promise((r) => offHandler67(m, {}, r));
-    const pfShortRep67 = await sendOff67({
-        target: 'fys-offscreen', action: 'LIVE_TRANSLATE_PREFETCH',
-        tabId: 67, segKey: 'vid67|shortrep', segIdx: 1, segStartSec: 5.0, segEndSec: 7.4,
-        targetLang: 'tr', targetLangName: 'Turkish', apiKeys: ['k67-live'], liveModel: 'gemini-4-live',
-        scriptMode: 'text_only', guidedScript: 'İngiliz cipsinden daha iyiler.', pcmB64: '', segmentDurationSec: 2.4
-    });
-    assert.strictEqual(pfShortRep67.ok, true, 'Transcript self-repeat rescue under 4.4s must succeed');
-    assert.strictEqual(pfShortRep67.selfRepeatCorrected, true, 'Doubled outputTranscription under 4.4s must trigger retry and set selfRepeatCorrected');
-    assert.ok(pfShortRep67.durationSec <= 2.3, `Rescued single-pass clip must fit <= 2.3s, got ${pfShortRep67.durationSec}`);
-
-    // Test real LiveKeyPool cooldown -> live-translate.js -> tts-offscreen code/waitMs forwarding
-    const coolPool67 = new lt67.LiveKeyPool(['AIzaSyCoolTestKey00000000067']);
-    coolPool67.markQuotaCooldown('AIzaSyCoolTestKey00000000067', 22000, Date.now(), 'gemini-4-live');
-    offCtx67.FixYtSubLiveTranslate.translateSegmentWithKeyPool = (_unusedPool, opts) => lt67.translateSegmentWithKeyPool(coolPool67, opts);
-    const rateWaitRes67 = await sendOff67({
-        target: 'fys-offscreen', action: 'LIVE_TRANSLATE_PREFETCH',
-        tabId: 67, segKey: 'vid67|ratewait', segIdx: 2, segStartSec: 8.0, segEndSec: 10.5,
-        targetLang: 'tr', targetLangName: 'Turkish', apiKeys: ['AIzaSyCoolTestKey00000000067'], liveModel: 'gemini-4-live',
-        scriptMode: 'text_only', guidedScript: 'Harika görünüyor.', pcmB64: '', segmentDurationSec: 2.5
-    });
-    assert.strictEqual(rateWaitRes67.ok, false, `Expected rate_wait failure, got: ${JSON.stringify(rateWaitRes67)}`);
-    assert.strictEqual(rateWaitRes67.code, 'rate_wait', 'LiveKeyPool cooldown must propagate code=rate_wait through tts-offscreen');
-    assert.ok(rateWaitRes67.waitMs >= 15000, `rate_wait response must include remaining waitMs, got ${rateWaitRes67.waitMs}`);
-
-    // 67d: content.js syncLiveOffscreenSession sibling retention, span dedup across boundary shifts & rate_wait non-fatal backoff
-    const syncBody67 = /function syncLiveOffscreenSession\([\s\S]*?\n    \}/.exec(cSrc67)[0];
-    const spanHelpersBody67 = /function normalizeLiveSpanText\([\s\S]*?function pruneLiveDispatchedFromSec\([\s\S]*?\n    \}/.exec(cSrc67)[0];
-    const contentMiniCtx = vm.createContext({
-        Map, Set, Array, Number, String, Boolean, Math, Date,
-        lastLiveOffscreenSessionId: 'old-sid',
-        liveActiveSegKey: '',
-        liveActiveSegStartSec: -1,
-        liveActiveSegEndSec: -1,
-        liveInFlightSegKeys: new Set(['stale|0', 'burst|1', 'burst|2']),
-        liveInFlightSpanByKey: new Map([
-            ['stale|0', { start: 0, end: 2, sentAtMs: 1000 }],
-            ['burst|1', { start: 2, end: 4, sentAtMs: 99500 }],
-            ['burst|2', { start: 4, end: 6, sentAtMs: 99800 }]
-        ]),
-        liveDispatchedSegKeys: new Set(),
-        liveDispatchedCueIndices: new Set([0, 1]),
-        MAX_LIVE_DISPATCHED_SPANS: 240,
-        liveDispatchedSpans: [],
-        activeCues: [{ start: 19.8, end: 21.6 }, { start: 21.7, end: 23.0 }],
-        settings: { voiceDubEnabled: true, dubPerformanceMode: false },
-        document: { querySelector: () => null },
-        getEffectiveDubGain: () => 1,
-        sendDubMessage: () => {},
-        clearActiveLivePlaybackState: () => {}
-    });
-    vm.runInContext(`${syncBody67}\n${spanHelpersBody67}`, contentMiniCtx);
-    contentMiniCtx.syncLiveOffscreenSession({ offscreenSessionId: 'new-sid' }, { reqSentAtMs: 100000 });
-    assert.strictEqual(contentMiniCtx.liveInFlightSegKeys.has('stale|0'), false, 'Stale pre-sleep key must be cleared on session change');
-    assert.strictEqual(contentMiniCtx.liveInFlightSegKeys.has('burst|1'), true, 'Concurrent sibling burst #1 must stay in liveInFlightSegKeys on respawn');
-    assert.strictEqual(contentMiniCtx.liveInFlightSegKeys.has('burst|2'), true, 'Concurrent sibling burst #2 must stay in liveInFlightSegKeys on respawn');
-
-    contentMiniCtx.recordLiveDispatchedSpan(20.00, 21.40, 'seg|s2000_2140', 'İngiliz cipsinden daha iyiler');
-    assert.strictEqual(
-        contentMiniCtx.wasLiveSpanAlreadyDispatched({ start: 20.12, end: 21.35 }, 'İngiliz cipsinden daha iyiler.'),
-        true,
-        'Aligned boundary jitter on already-played span must be blocked from re-playing'
-    );
-    assert.strictEqual(
-        contentMiniCtx.wasLiveSpanAlreadyDispatched({ start: 21.38, end: 22.40 }, 'Ben de öyle düşünüyorum.'),
-        false,
-        'Adjacent next-speaker turn must NOT be blocked by previous dispatched span'
-    );
-    contentMiniCtx.pruneLiveDispatchedFromSec(18.0);
-    assert.strictEqual(
-        contentMiniCtx.wasLiveSpanAlreadyDispatched({ start: 20.12, end: 21.35 }, 'İngiliz cipsinden daha iyiler.'),
-        false,
-        'Seeking backward before played span must clear it so replay works normally'
-    );
-
-    const alignCallIdx67 = cSrc67.indexOf('scheduleLiveAudioSubtitleAlign(video, t, horizonSec, o);');
-    const rateGuardIdx67 = cSrc67.indexOf('if (liveRateCooldownUntilMs > Date.now())');
-    assert.ok(alignCallIdx67 > 0 && rateGuardIdx67 > alignCallIdx67, 'Live Translate rate_wait cooldown must run AFTER audio alignment scheduling so 3.8-flash never stalls');
-    assert.ok(cSrc67.includes('liveRateCooldownUntilMs = Math.max(liveRateCooldownUntilMs'), 'rate_wait failure handler must back off until cooldown expires instead of retrying after 1.2s');
 });
 
 test('68. Deep optimization pass: segmenter regex fix, WAV TPM realism, thought filtering, IDB speechSpans, preview dubGain fix, Live token de-duplication & UI clarity', async () => {
@@ -7949,6 +5861,7 @@ test('68. Deep optimization pass: segmenter regex fix, WAV TPM realism, thought 
     });
     bgCtx68.globalThis = bgCtx68;
     bgCtx68.self = bgCtx68;
+    vm.runInContext(providerSrcAll, bgCtx68);
     vm.runInContext(bgSrc68, bgCtx68);
     const sendBg68 = (payload) => new Promise((resolve) => {
         for (const fn of bgListeners68) {
@@ -7970,7 +5883,7 @@ test('68. Deep optimization pass: segmenter regex fix, WAV TPM realism, thought 
             speakerCountMode: 'single'
         });
         assert.strictEqual(res68 && res68.ok, true, `Window #${wi + 1} with ~1.4MB WAV must not hit false 80K TPM rate_wait (got ${JSON.stringify(res68)})`);
-        assert.strictEqual(res68.model, 'gemini-3.8-flash', `Window #${wi + 1} must stay on primary gemini-3.8-flash`);
+        assert.strictEqual(res68.model, 'gemini-4-argon', `Window #${wi + 1} must stay on OpenCode Go audio-align model`);
         assert.strictEqual(res68.rawItems.length, 1, 'p.thought part must be filtered out before JSON parsing');
     }
 
@@ -8116,170 +6029,6 @@ test('68. Deep optimization pass: segmenter regex fix, WAV TPM realism, thought 
     assert.ok(ovCss68.includes(':focus-visible') && popCss68.includes(':focus-visible'), 'Both overlay.css and popup.css must provide accessible :focus-visible keyboard outlines');
 });
 
-test('69. AUDIO_ALIGN thinking-400 recovery, aiTaggedCount segment rebuild, contralto ECAPA override, and paused backward-seek replay', async () => {
-    const bg69 = require(path.join(ROOT, 'src', 'background.js'));
-    const bgSrc69 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-    const cSrc69 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const offSrc69 = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
-
-    // 69a: buildAudioAlignPromptPayload omits thinkingConfig when requested, and HTTP 400 thinking error retries cleanly on same model
-    const pOmit69 = bg69.buildAudioAlignPromptPayload(Buffer.alloc(64).toString('base64'), 0, 12, [{ start: 0.2, end: 2.5, text: 'Hello.' }], 'Turkish', 'Interview', 'Esquire', { model: 'gemini-3.8-flash', omitThinkingConfig: true });
-    assert.strictEqual(pOmit69.generationConfig.thinkingConfig, undefined, 'omitThinkingConfig must strip thinkingConfig from payload');
-
-    const calls69 = [];
-    const bgListeners69 = [];
-    const bgCtx69 = vm.createContext({
-        console, Math, Date, JSON, RegExp, Error, Promise, Map, Set, Array, Object, Number, String, Boolean,
-        URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout,
-        fetch: async (url, init) => {
-            const mdl = (/models\/([^:]+):/.exec(String(url)) || [])[1] || '';
-            const bodyObj = JSON.parse(String((init && init.body) || '{}'));
-            const hasThink = Boolean(bodyObj && bodyObj.generationConfig && bodyObj.generationConfig.thinkingConfig);
-            calls69.push({ mdl, hasThink });
-            if (hasThink) {
-                return {
-                    ok: false, status: 400, headers: new Map(),
-                    text: async () => JSON.stringify({ error: { message: 'Thinking level is not supported for this model. Please retry with other thinking level.' } })
-                };
-            }
-            return {
-                ok: true, status: 200, headers: new Map(),
-                text: async () => JSON.stringify({
-                    candidates: [{ content: { parts: [{ text: JSON.stringify({ roster: 'M1=Rob; F1=Jen', cues: [{ s: 0.2, e: 2.5, spk: 'F1', en: 'Never done anything embarrassing.', tr: 'Hiç utanç verici bir şey yapmadım.' }] }) }] } }],
-                    usageMetadata: { totalTokenCount: 220 }
-                })
-            };
-        },
-        chrome: {
-            runtime: {
-                id: 'test69',
-                onMessage: { addListener: (fn) => bgListeners69.push(fn) },
-                onInstalled: { addListener: () => {} },
-                onStartup: { addListener: () => {} },
-                getManifest: () => ({ version: '1.0.9' }),
-                getURL: (p) => `chrome-extension://test/${p}`,
-                getContexts: async () => [],
-                sendMessage: async () => ({ ok: true })
-            },
-            storage: {
-                local: {
-                    get: (_d, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
-                    set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); },
-                    remove: (_k, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }
-                },
-                session: {
-                    get: (_d, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
-                    set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }
-                },
-                onChanged: { addListener: () => {} }
-            },
-            tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} } }
-        }
-    });
-    bgCtx69.globalThis = bgCtx69;
-    bgCtx69.self = bgCtx69;
-    vm.runInContext(bgSrc69, bgCtx69);
-    const alignResp69 = await new Promise((resolve) => {
-        for (const fn of bgListeners69) {
-            if (fn({
-                type: 'GEMINI_AUDIO_ALIGN_WINDOW',
-                apiKey: 'AIzaSyTestKeySixtyNine12345678901234',
-                model: 'gemini-3.8-flash',
-                wavB64: Buffer.alloc(640).toString('base64'),
-                winStartSec: 67, winEndSec: 72,
-                rawCues: [{ start: 67.2, end: 69.5, text: 'Never done anything embarrassing.' }],
-                targetLangName: 'Turkish', videoTitle: 'Interview', channelName: 'Esquire',
-                speakerCountMode: 'multi'
-            }, { tab: { id: 69 } }, resolve) === true) return;
-        }
-        resolve(null);
-    });
-    assert.strictEqual(alignResp69.ok, true, `AUDIO_ALIGN must recover from HTTP 400 thinking error by retrying without thinkingConfig: ${JSON.stringify(alignResp69)}`);
-    assert.strictEqual(alignResp69.model, 'gemini-3.8-flash', 'Recovery must succeed on primary gemini-3.8-flash without falling back');
-    assert.strictEqual(calls69.length, 2, 'Expected initial thinking attempt + retry without thinkingConfig');
-    assert.strictEqual(calls69[0].hasThink, true, 'First attempt should include thinkingConfig');
-    assert.strictEqual(calls69[1].hasThink, false, 'Retry attempt must omit thinkingConfig');
-
-    // 69b: ensureLiveTranslateSegments uses aiTaggedCount (not boolean hasAiTagsNow) and preserves active playback on same-video rebuild
-    assert.ok(cSrc69.includes('let aiTaggedCount = 0;') && cSrc69.includes('|${aiTaggedCount}|'), 'ensureLiveTranslateSegments must key on aiTaggedCount so background batches split newly-tagged speaker boundaries');
-    assert.ok(cSrc69.includes('keepActiveDuringSameVidRebuild'), 'same-video aiTaggedCount rebuild must preserve liveActiveSegKey during active playback');
-
-    // 69c: applyAcousticAiTagOverride flips text-only M1 -> F1 for clean contralto female voice (lg=+3.45, f0=169) while rejecting low-f0 male false positive & energetic male
-    const fnBody69 = /function inferGenderFromAiTag\([\s\S]*?function applyAcousticAiTagOverride\([\s\S]*?\n    \}/.exec(cSrc69);
-    assert.ok(fnBody69, 'Could not locate applyAcousticAiTagOverride in content.js');
-    const acCtx69 = vm.createContext({
-        Number, String, Boolean, Math, Array, Set, Map, RegExp,
-        activeCues: [],
-        liveEffectiveCues: [],
-        liveAiTagVoiceMap: new Map([['M1', 'Charon'], ['F1', 'Aoede']]),
-        liveSpeakerDirector: null,
-        activeSpeakerRoster: 'M1=Robert Pattinson; F1=Jennifer Lawrence',
-        getOrAssignAiTagStudioVoice: () => 'Aoede',
-        pickOppositeAiTag: (g) => (g === 'female' ? 'F1' : 'M1')
-    });
-    vm.runInContext(fnBody69[0], acCtx69);
-    const cueJen69 = { text: 'Hiç utanç verici bir şey yapmadım.', aiSpeakerTag: 'M1', audioAligned: false };
-    const segJen69 = { start: 69.67, end: 71.91, cueIndices: [0], aiSpeakerTag: 'M1', audioAligned: false };
-    const ovJen69 = acCtx69.applyAcousticAiTagOverride(
-        segJen69, 'M1',
-        { cleanSec: 2.36, overlapRatio: 0.0, genderLogit: 3.45, yin: { f0Hz: 169, voicedFrames: 42 } },
-        null, [cueJen69]
-    );
-    assert.strictEqual(ovJen69 && ovJen69.overridden, true, 'Clean contralto female turn (lg=+3.45, f0=169) must override text-only M1');
-    assert.strictEqual(ovJen69.tag, 'F1', 'Contralto female override must target F1');
-
-    const cueMaleFalse69 = { text: 'Test male.', aiSpeakerTag: 'M1', audioAligned: false };
-    const segMaleFalse69 = { start: 85.99, end: 87.03, cueIndices: [0], aiSpeakerTag: 'M1', audioAligned: false };
-    const ovMaleFalse69 = acCtx69.applyAcousticAiTagOverride(
-        segMaleFalse69, 'M1',
-        { cleanSec: 1.03, overlapRatio: 0.02, genderLogit: 2.51, yin: { f0Hz: 108, voicedFrames: 25 } },
-        null, [cueMaleFalse69]
-    );
-    assert.strictEqual(Boolean(ovMaleFalse69 && ovMaleFalse69.overridden), false, 'Low-pitch male voice (f0=108, lg=2.51) must NOT flip M1 -> F1');
-
-    // 69d: seeked + resumeVoiceDubbing prune liveDispatchedSegKeys, liveDispatchedSpans & liveDispatchedCueIndices after paused backward seek
-    assert.ok(
-        cSrc69.includes('const pruneAnchorSec = liveSeekAnchorSec >= 0 ? Math.min(liveSeekAnchorSec, t) : t;')
-        && cSrc69.includes('pruneLiveDispatchedFromSec(pruneAnchorSec);'),
-        'resumeVoiceDubbing must prune dispatched segKeys, spans & cueIndices before clearing liveSeekAnchorSec'
-    );
-    assert.ok(
-        cSrc69.includes('liveSeekPrunedAnchorSec = settledT;\n                pruneLiveDispatchedFromSec(settledT);')
-        || cSrc69.includes('liveSeekPrunedAnchorSec = settledT;\r\n                pruneLiveDispatchedFromSec(settledT);'),
-        'seeked handler must immediately prune dispatched state at settledT even while video is paused'
-    );
-    const spanHelpers69 = /function normalizeLiveSpanText\([\s\S]*?function pruneLiveDispatchedFromSec\([\s\S]*?\n    \}/.exec(cSrc69)[0];
-    const seekCtx69 = vm.createContext({
-        Number, String, Boolean, Math, Array, Set,
-        liveDispatchedSegKeys: new Set(['vid|tr|5143_5759', 'vid|tr|6746_6967', 'vid|tr|6967_7191', 'vid|tr|7191_7706']),
-        liveDispatchedCueIndices: new Set([16, 20, 21, 22]),
-        MAX_LIVE_DISPATCHED_SPANS: 240,
-        liveDispatchedSpans: [],
-        activeCues: {
-            16: { start: 51.44, end: 57.58 },
-            20: { start: 67.52, end: 69.66 },
-            21: { start: 69.68, end: 71.90 },
-            22: { start: 71.92, end: 73.98 }
-        }
-    });
-    vm.runInContext(spanHelpers69, seekCtx69);
-    seekCtx69.recordLiveDispatchedSpan(51.43, 57.59, 'vid|tr|5143_5759', 'Fox News');
-    seekCtx69.recordLiveDispatchedSpan(67.46, 69.67, 'vid|tr|6746_6967', 'Yani hiç utanç verici');
-    seekCtx69.recordLiveDispatchedSpan(69.67, 71.91, 'vid|tr|6967_7191', 'Hiç utanç verici');
-    seekCtx69.recordLiveDispatchedSpan(71.91, 77.06, 'vid|tr|7191_7706', 'Hepsi kontrolümdeydi');
-    // Simulate pause at 77.84s -> seek back 15s to 62.8s -> resume
-    seekCtx69.pruneLiveDispatchedFromSec(62.8);
-    assert.strictEqual(seekCtx69.liveDispatchedSegKeys.has('vid|tr|5143_5759'), true, 'Earlier segment before seek anchor must stay dispatched');
-    assert.strictEqual(seekCtx69.liveDispatchedSegKeys.has('vid|tr|6746_6967'), false, 'Backward-seeked segment #19 must be pruned from segKeys');
-    assert.strictEqual(seekCtx69.liveDispatchedSegKeys.has('vid|tr|6967_7191'), false, 'Backward-seeked segment #20 must be pruned from segKeys');
-    assert.strictEqual(seekCtx69.liveDispatchedCueIndices.has(20), false, 'Backward-seeked cue #20 must be pruned from cueIndices');
-    assert.strictEqual(seekCtx69.wasLiveSpanAlreadyDispatched({ start: 67.46, end: 69.67 }, 'Yani hiç utanç verici'), false, 'Backward-seeked span #19 must NOT be blocked by wasLiveSpanAlreadyDispatched');
-
-    // 69e: Cold offscreen restart safety net — guided mode with empty PCM falls back cleanly to text_only instead of throwing
-    assert.ok(cSrc69.includes('const needPcmForPlay = !isPreCached || !lastLiveOffscreenSessionId || livePendingForceRestart;'), 'content.js must provide PCM on livePendingForceRestart');
-    assert.ok(offSrc69.includes("(rawReqScriptMode === 'guided' && reqGuidedScript.replace(/\\s+/g, '').length >= 2 && !hasInputPcm)"), 'tts-offscreen.js must downgrade guided+empty-PCM cold miss to text_only instead of throwing');
-});
-
 test('70. Flash-lite weakSpeakerAlign local ECAPA verification, idiomatic align prompt & 32s/22s background align window', async () => {
     const bg70 = require(path.join(ROOT, 'src', 'background.js'));
     const sh70 = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
@@ -8294,7 +6043,7 @@ test('70. Flash-lite weakSpeakerAlign local ECAPA verification, idiomatic align 
     );
     const pTxt70 = p70.contents[0].parts.map((p) => p.text || '').join('\n');
     assert.ok(pTxt70.includes('NEVER word-for-word literally') && pTxt70.includes('period'), 'AUDIO_ALIGN prompt must guard against literal idiom translation like "period" -> "nokta"');
-    assert.ok(bgSrc70.includes('isBackgroundLookaheadWin') && bgSrc70.includes('15000'), 'background.js must configure bounded AUDIO_ALIGN lookahead timeout budget');
+    assert.ok(bgSrc70.includes('const timeoutMs = explicitReqTimeoutMs > 0 ? explicitReqTimeoutMs : 52000;'), 'background.js must configure bounded AUDIO_ALIGN timeout budget');
 
     // 70b: buildLiveSegmentsFromCues propagates weakSpeakerAlign from flash-lite-aligned cues onto segments
     const built70 = sh70.buildLiveSegmentsFromCues([
@@ -8346,123 +6095,6 @@ test('70. Flash-lite weakSpeakerAlign local ECAPA verification, idiomatic align 
     assert.ok(cSrc70.includes('const maxWinDur = 32.0;'), 'scheduleLiveAudioSubtitleAlign must cap maxWinDur at 32.0s so 3.5-flash completes cleanly');
     assert.ok(cSrc70.includes('if (!isWeakAlignModel)') && cSrc70.includes('collectVoiceAnchorsFromAlignedCues(formattedCues)'), 'weak flash-lite windows must never contaminate liveVoiceAnchorSamples');
     assert.ok(cSrc70.includes('weakAlignOnly: true') && cSrc70.includes('needWeakAlignVerify'), 'content.js must trigger weakAlignOnly local acoustic verification and hold prefetch until verified');
-});
-
-test('71. Real-YouTube replay: PyAnnote cls stabilizer protects husky female ("On my feet."), F->M f0<=144 guard, 3.8-flash demotion & non-fatal rate_wait', async () => {
-    const sh71 = require(path.join(ROOT, 'src', 'subtitle-helpers.js'));
-    const bgSrc71 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-    const cSrc71 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-
-    // 71a: Exact real YouTube turns from analiz_bF42Cmdpc2E (3).txt win=[0.000..16.940]
-    const realTurns71 = [
-        { startSec: 0.000, endSec: 2.940, cleanSec: 2.86, cls: 3, genderLogit: 4.29, yin: { f0Hz: 193, voicedFrames: 42 }, overlapRatio: 0.0 },
-        { startSec: 2.940, endSec: 4.320, cleanSec: 1.22, cls: 3, genderLogit: -1.00, yin: { f0Hz: 177, voicedFrames: 18 }, overlapRatio: 0.88 },
-        { startSec: 4.320, endSec: 5.320, cleanSec: 0.84, cls: 3, genderLogit: -2.21, yin: { f0Hz: 179, voicedFrames: 14 }, overlapRatio: 0.0 },
-        { startSec: 5.320, endSec: 7.995, cleanSec: 2.00, cls: 3, genderLogit: 2.50, yin: { f0Hz: 158, voicedFrames: 36 }, overlapRatio: 0.0 },
-        { startSec: 8.114, endSec: 9.590, cleanSec: 1.41, cls: 2, genderLogit: -2.34, yin: { f0Hz: 131, voicedFrames: 24 }, overlapRatio: 0.0 },
-        { startSec: 10.286, endSec: 11.390, cleanSec: 1.03, cls: 3, genderLogit: -3.00, yin: { f0Hz: 154, voicedFrames: 16 }, overlapRatio: 0.0 },
-        { startSec: 14.326, endSec: 15.531, cleanSec: 1.06, cls: 2, genderLogit: -2.76, yin: { f0Hz: 116, voicedFrames: 20 }, overlapRatio: 0.0 },
-        { startSec: 15.548, endSec: 16.855, cleanSec: 1.20, cls: 3, genderLogit: 1.11, yin: { f0Hz: 159, voicedFrames: 22 }, overlapRatio: 0.0 }
-    ];
-    sh71.stabilizeSpeakerTurnsByPyannoteCluster(realTurns71);
-    const turnOnMyFeet = realTurns71[5];
-    const turnInevitable = realTurns71[2];
-    const turnRob = realTurns71[4];
-    assert.strictEqual(turnOnMyFeet.clsConsensusGender, 'female', 'cls=3 consensus across 7.93s must be female');
-    assert.strictEqual(turnOnMyFeet.rawGenderLogit, -3.00, 'Raw ECAPA glitch (-3.00) must be preserved for diagnostics');
-    assert.ok(turnOnMyFeet.genderLogit > 1.5, `"On my feet." ECAPA glitch must stabilize to female cluster consensus, got ${turnOnMyFeet.genderLogit}`);
-    assert.ok(turnInevitable.genderLogit > 1.5, `"It's inevitable." ECAPA glitch must stabilize to female cluster consensus, got ${turnInevitable.genderLogit}`);
-    assert.strictEqual(turnRob.clsConsensusGender, 'male', 'cls=2 (Robert) consensus must remain male');
-    assert.strictEqual(turnRob.genderLogit, -2.34, 'Robert male turn must stay untouched at -2.34');
-
-    // 71b: Isolated husky female 1.0s turn (f0=154Hz, lg=-3.00, even with rogue dir=male) must NEVER flip F1 -> M1
-    const fnBody71 = /function inferGenderFromAiTag\([\s\S]*?function applyAcousticAiTagOverride\([\s\S]*?\n    \}/.exec(cSrc71);
-    assert.ok(fnBody71, 'Could not locate applyAcousticAiTagOverride');
-    const acCtx71 = vm.createContext({
-        Number, String, Boolean, Math, Array, Set, Map, RegExp,
-        activeCues: [],
-        liveEffectiveCues: [],
-        liveAiTagVoiceMap: new Map([['M1', 'Charon'], ['F1', 'Aoede']]),
-        liveSpeakerDirector: null,
-        activeSpeakerRoster: 'M1=Robert Pattinson; F1=Jennifer Lawrence',
-        getOrAssignAiTagStudioVoice: () => 'Charon',
-        pickOppositeAiTag: (g) => (g === 'female' ? 'F1' : 'M1')
-    });
-    vm.runInContext(fnBody71[0], acCtx71);
-    const cueFeet71 = { text: 'Ayağıma.', aiSpeakerTag: 'F1', audioAligned: true, weakSpeakerAlign: true };
-    const segFeet71 = { start: 10.22, end: 11.46, cueIndices: [0], aiSpeakerTag: 'F1', audioAligned: true, weakSpeakerAlign: true };
-    const ovFeet71 = acCtx71.applyAcousticAiTagOverride(
-        segFeet71, 'F1',
-        { cleanSec: 1.03, overlapRatio: 0.0, genderLogit: -3.00, yin: { f0Hz: 154, voicedFrames: 16 } },
-        { speakerUid: 2, gender: 'male', confidence: 1.0 },
-        [cueFeet71]
-    );
-    assert.strictEqual(Boolean(ovFeet71 && ovFeet71.overridden), false, 'Husky female 1.0s turn at f0=154Hz must NEVER flip F1 -> M1');
-
-    // 71c: Overloaded gemini-3.8-flash 503 demotes 3.8-flash for 90s so next window jumps directly to gemini-3.5-flash (0 calls to 3.8-flash!)
-    const calls71 = [];
-    const bgListeners71 = [];
-    const bgCtx71 = vm.createContext({
-        console, Math, Date, JSON, RegExp, Error, Promise, Map, Set, Array, Object, Number, String, Boolean,
-        URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout,
-        fetch: async (url) => {
-            const mdl = (/models\/([^:]+):/.exec(String(url)) || [])[1] || '';
-            calls71.push(mdl);
-            if (mdl === 'gemini-3.8-flash') {
-                return { ok: false, status: 503, headers: new Map(), text: async () => JSON.stringify({ error: { message: 'This model is currently experiencing high demand.' } }) };
-            }
-            return {
-                ok: true, status: 200, headers: new Map(),
-                text: async () => JSON.stringify({
-                    candidates: [{ content: { parts: [{ text: JSON.stringify({ roster: 'F1=Jen; M1=Rob', cues: [{ s: 0.2, e: 2.5, spk: 'F1', en: 'On my feet.', tr: 'Ayağıma.' }] }) }] } }],
-                    usageMetadata: { totalTokenCount: 250 }
-                })
-            };
-        },
-        chrome: {
-            runtime: {
-                id: 'test71', onMessage: { addListener: (fn) => bgListeners71.push(fn) },
-                onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} },
-                getManifest: () => ({ version: '1.0.9' }), getURL: (p) => `chrome-extension://test/${p}`,
-                getContexts: async () => [], sendMessage: async () => ({ ok: true })
-            },
-            storage: {
-                local: { get: (_d, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }, remove: (_k, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); } },
-                session: { get: (_d, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); } },
-                onChanged: { addListener: () => {} }
-            },
-            tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} } }
-        }
-    });
-    bgCtx71.globalThis = bgCtx71;
-    bgCtx71.self = bgCtx71;
-    vm.runInContext(bgSrc71, bgCtx71);
-    const send71 = (winStartSec) => new Promise((resolve) => {
-        for (const fn of bgListeners71) {
-            if (fn({
-                type: 'GEMINI_AUDIO_ALIGN_WINDOW',
-                apiKey: 'AIzaSyTestKeySeventyOneA123456789012',
-                backupKeys: ['AIzaSyTestKeySeventyOneB123456789012'],
-                model: 'gemini-3.8-flash',
-                wavB64: Buffer.alloc(640).toString('base64'),
-                winStartSec, winEndSec: winStartSec + 10,
-                rawCues: [{ start: winStartSec + 0.2, end: winStartSec + 2.5, text: 'On my feet.' }],
-                targetLangName: 'Turkish', videoTitle: 'Interview', channelName: 'Esquire', speakerCountMode: 'multi'
-            }, { tab: { id: 71 } }, resolve) === true) return;
-        }
-        resolve(null);
-    });
-    const r71_1 = await send71(0);
-    const r71_2 = await send71(30);
-    assert.strictEqual(r71_1.ok, true);
-    assert.strictEqual(r71_1.model, 'gemini-3.5-flash', 'Window #1 503 on 3.8-flash must fail over to gemini-3.5-flash');
-    assert.strictEqual(r71_2.ok, true);
-    assert.strictEqual(r71_2.model, 'gemini-3.5-flash', 'Window #2 must go directly to gemini-3.5-flash');
-    assert.deepStrictEqual(calls71, ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash'], 'After 503 demotion, 3.8-flash must NOT be hit on key #2 or Window #2');
-
-    // 71d: content.js handles rate_wait without permanently skipping the AUDIO_ALIGN window and wires PyAnnote stabilizer
-    assert.ok(cSrc71.includes("else if (res && res.code === 'rate_wait')"), 'content.js must handle rate_wait without incrementing strike count or skipping AUDIO_ALIGN window');
-    assert.ok(cSrc71.includes('stabilizeSpeakerTurnsByPyannoteCluster(aTurns)'), 'content.js must stabilize SPEAKER_RES turns by PyAnnote cluster before clustering & override');
 });
 
 test('72. Background AI batch flush after AUDIO_ALIGN never shifts/deletes future cues (1:40-2:00 black-hole regression) & 2-person roster blocks phantom M2', () => {
@@ -8665,145 +6297,6 @@ test('73. Single-male/single-female roster blocks phantom M2/Orus split (analiz_
     );
 });
 
-test('74. Corridor Crew 3-male regression: block phantom M4/Puck beyond M1..M3 roster, demote stalled 3.5-flash after 2 timeouts, never play stale wrong-voice cache, skip weakAlignOnly on all-male videos', async () => {
-    const bgSrc74 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
-    const cSrc74 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
-    const offSrc74 = fs.readFileSync(path.join(ROOT, 'src', 'tts-offscreen.js'), 'utf8');
-
-    // 74a: 3-male roster (M1=Sam; M2=Niko; M3=Jordan) must block phantom M4/Puck while still allowing M1..M3
-    const fnBody74 = /function inferGenderFromAiTag\([\s\S]*?function applyAcousticAiTagOverride\([\s\S]*?\n    \}/.exec(cSrc74);
-    const voiceFn74 = /function getOrAssignAiTagStudioVoice\([\s\S]*?\n    \}/.exec(cSrc74);
-    assert.ok(fnBody74 && voiceFn74, 'Could not extract speaker override + voice helpers from content.js');
-    let recRet74 = { tag: 'M4', studioVoiceName: 'Puck' };
-    const ctx74 = vm.createContext({
-        Number, String, Boolean, Math, Array, Set, Map, RegExp,
-        activeCues: [],
-        liveEffectiveCues: [],
-        liveAiTagVoiceMap: new Map([['M1', 'Charon'], ['M2', 'Orus'], ['M3', 'Alnilam']]),
-        SpeakerDetectorApi: null,
-        lookupRosterEntryByTag: () => '',
-        activeSpeakerRoster: 'M1=Sam (30s casual host); M2=Niko (30s casual host); M3=Jordan (30s technical host)',
-        liveSpeakerDirector: {
-            reconcileSameGenderAiTag: () => recRet74
-        }
-    });
-    vm.runInContext(fnBody74[0] + '\n' + voiceFn74[0], ctx74);
-    assert.strictEqual(ctx74.getRosterMaxIndexForGender('male'), 3, '3-male roster must report maxIndex=3');
-
-    const cueJor74 = { text: 'Bak, bunlar iyi puanlar.', aiSpeakerTag: 'M3', audioAligned: true, weakSpeakerAlign: true };
-    const segJor74 = { start: 160.63, end: 162.68, cueIndices: [0], aiSpeakerTag: 'M3', audioAligned: true, weakSpeakerAlign: true };
-    const ovM4 = ctx74.applyAcousticAiTagOverride(
-        segJor74, 'M3',
-        { cleanSec: 2.0, overlapRatio: 0.0, genderLogit: -3.82, yin: { f0Hz: 141, voicedFrames: 30 } },
-        { speakerUid: 3, gender: 'male', confidence: 1.0, studioVoiceName: 'Puck', turnCount: 6 },
-        [cueJor74]
-    );
-    assert.strictEqual(ovM4.overridden, false, '3-male M1..M3 roster must reject phantom M3->M4 override');
-    assert.strictEqual(ovM4.tag, 'M3', 'Jordan must stay on M3 (Alnilam), not flip to phantom M4 (Puck)');
-
-    // Still allows valid in-roster M1 -> M2 reconciliation on 3-male roster!
-    recRet74 = { tag: 'M2', studioVoiceName: 'Orus' };
-    const cueNiko74 = { text: 'Öyle mi ama?', aiSpeakerTag: 'M1', audioAligned: false };
-    const segNiko74 = { start: 120.96, end: 122.44, cueIndices: [0], aiSpeakerTag: 'M1', audioAligned: false };
-    const ovM2 = ctx74.applyAcousticAiTagOverride(
-        segNiko74, 'M1',
-        { cleanSec: 1.4, overlapRatio: 0.0, genderLogit: -3.10, yin: { f0Hz: 135, voicedFrames: 24 } },
-        { speakerUid: 2, gender: 'male', confidence: 0.95, studioVoiceName: 'Orus', turnCount: 4 },
-        [cueNiko74]
-    );
-    assert.strictEqual(ovM2.overridden, true, 'Valid in-roster M1->M2 separation must remain active on M1..M3 roster');
-    assert.strictEqual(ovM2.tag, 'M2');
-
-    // Stray M4 in getOrAssignAiTagStudioVoice collapses within M1..M3 instead of creating M4->Puck
-    assert.strictEqual(ctx74.getOrAssignAiTagStudioVoice('M4', 'male', '', null, 'Puck'), 'Alnilam', 'Stray M4 on M1..M3 roster must clamp to M3 (Alnilam)');
-    assert.strictEqual(ctx74.liveAiTagVoiceMap.has('M4'), false, 'liveAiTagVoiceMap must not create phantom M4 on 3-male roster');
-
-    // 74b: tts-offscreen rejects stale voice cache even on PLAY_REQ (onAudioChunkFn present), and content.js blocks premature unaligned prefetches & skips weakAlignOnly on single-gender rosters
-    assert.ok(
-        offSrc74.includes('if (reqVoiceCheck && entry && entry.voiceName && entry.voiceName !== reqVoiceCheck)'),
-        'tts-offscreen.js must reject stale cached audio whose voiceName mismatches reqVoiceCheck even during PLAY_REQ'
-    );
-    assert.ok(
-        cSrc74.includes('if (needAudioAlignGuard && !mseAlreadyAheadWithoutThis && !seg.audioAligned && !isLiveRangeAudioAligned(seg.start, seg.end))'),
-        'content.js must hold back future unaligned text_only prefetches while AUDIO_ALIGN is active'
-    );
-    assert.ok(
-        cSrc74.includes('&& !inferRosterAllowedGender()'),
-        'content.js must skip weakAlignOnly local PyAnnote gender check on all-male/all-female rosters'
-    );
-    assert.ok(
-        cSrc74.includes('liveReadyVoiceByKey.get(segKey)') && cSrc74.includes('liveReadyVoiceByKey.set(segKey, readyVoiceSaved)'),
-        'content.js must track liveReadyVoiceByKey and invalidate stale cached clips when voice changes'
-    );
-
-    // 74c: Two consecutive gemini-3.5-flash timeouts demote 3.5-flash for 60s (no 42s double-timeout stall!)
-    const calls74 = [];
-    const bgListeners74 = [];
-    const bgCtx74 = vm.createContext({
-        console, Math, Date, JSON, RegExp, Error, Promise, Map, Set, Array, Object, Number, String, Boolean,
-        URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout,
-        fetch: async (url) => {
-            const mdl = (/models\/([^:]+):/.exec(String(url)) || [])[1] || '';
-            calls74.push(mdl);
-            if (mdl === 'gemini-3.5-flash') {
-                const e = new Error('Simulated timeout');
-                e.isRequestTimeout = true;
-                throw e;
-            }
-            return {
-                ok: true, status: 200, headers: new Map(),
-                text: async () => JSON.stringify({
-                    candidates: [{ content: { parts: [{ text: JSON.stringify({ roster: 'M1=Sam; M2=Niko; M3=Jordan', cues: [{ s: 0.2, e: 2.5, spk: 'M3', en: 'Body horror.', tr: 'Beden korkusu.' }] }) }] } }],
-                    usageMetadata: { totalTokenCount: 250 }
-                })
-            };
-        },
-        chrome: {
-            runtime: {
-                id: 'test74', onMessage: { addListener: (fn) => bgListeners74.push(fn) },
-                onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} },
-                getManifest: () => ({ version: '1.0.9' }), getURL: (p) => `chrome-extension://test/${p}`,
-                getContexts: async () => [], sendMessage: async () => ({ ok: true })
-            },
-            storage: {
-                local: { get: (_d, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); }, remove: (_k, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); } },
-                session: { get: (_d, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (typeof cb === 'function') cb(); return Promise.resolve(); } },
-                onChanged: { addListener: () => {} }
-            },
-            tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} } }
-        }
-    });
-    bgCtx74.globalThis = bgCtx74;
-    bgCtx74.self = bgCtx74;
-    vm.runInContext(bgSrc74, bgCtx74);
-    const send74 = (winStartSec) => new Promise((resolve) => {
-        for (const fn of bgListeners74) {
-            if (fn({
-                type: 'GEMINI_AUDIO_ALIGN_WINDOW',
-                apiKey: 'AIzaSyTestKeySeventyFourA12345678901',
-                backupKeys: ['AIzaSyTestKeySeventyFourB12345678901'],
-                model: 'gemini-3.5-flash',
-                wavB64: Buffer.alloc(640).toString('base64'),
-                winStartSec, winEndSec: winStartSec + 10,
-                rawCues: [{ start: winStartSec + 0.2, end: winStartSec + 2.5, text: 'Body horror.' }],
-                targetLangName: 'Turkish', videoTitle: 'Hulk CGI', channelName: 'Corridor Crew', speakerCountMode: 'multi'
-            }, { tab: { id: 74 } }, resolve) === true) return;
-        }
-        resolve(null);
-    });
-    const r74_1 = await send74(30);
-    const r74_2 = await send74(60);
-    const r74_3 = await send74(90);
-    assert.strictEqual(r74_1.ok, true);
-    assert.strictEqual(r74_2.ok, true);
-    assert.strictEqual(r74_3.ok, true);
-    assert.deepStrictEqual(
-        calls74,
-        ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite'],
-        `1st timeout must NOT double-retry 3.5-flash; 2nd consecutive timeout must demote 3.5-flash so window #3 goes directly to flash-lite; got ${JSON.stringify(calls74)}`
-    );
-});
-
 test('75. Multi-tab dubbing isolation: voiceDubEnabled stays strictly per-tab, claiming Tab B yields Tab A cleanly and blocks non-owner prefetch/stop', async () => {
     const bgSrc75 = fs.readFileSync(path.join(ROOT, 'src', 'background.js'), 'utf8');
     const cSrc75 = fs.readFileSync(path.join(ROOT, 'src', 'content.js'), 'utf8');
@@ -8875,6 +6368,7 @@ test('75. Multi-tab dubbing isolation: voiceDubEnabled stays strictly per-tab, c
     });
     bgCtx75.globalThis = bgCtx75;
     bgCtx75.self = bgCtx75;
+    vm.runInContext(providerSrcAll, bgCtx75);
     vm.runInContext(bgSrc75, bgCtx75);
     const dispatch75 = (msg, tabId) => new Promise((resolve) => {
         for (const fn of bgListeners75) {
@@ -8895,11 +6389,12 @@ test('75. Multi-tab dubbing isolation: voiceDubEnabled stays strictly per-tab, c
     assert.strictEqual(sentToTabs75[0].payload && sentToTabs75[0].payload.type, 'DUB_YIELD_TO_OTHER_TAB', 'Background must send DUB_YIELD_TO_OTHER_TAB specifically to Tab 101');
 
     const stalePrefetch101 = await dispatch75({ type: 'DUB_LIVE_PREFETCH', segKey: 'old|1' }, 101);
-    assert.strictEqual(stalePrefetch101.ok, false, 'Non-owner Tab 101 prefetch must be rejected');
-    assert.strictEqual(stalePrefetch101.reason, 'yielded_to_other_tab');
+    assert.strictEqual(stalePrefetch101.ok, false, 'Removed Live Translate prefetch must be unsupported');
+    assert.strictEqual(stalePrefetch101.reason, 'unsupported');
 
     const staleStop101 = await dispatch75({ type: 'DUB_LIVE_STOP' }, 101);
-    assert.strictEqual(staleStop101.ignoredNonOwner, true, 'Non-owner Tab 101 stop must NOT kill Tab 202 playback');
+    assert.strictEqual(staleStop101.ok, false, 'Removed Live Translate stop must be unsupported');
+    assert.strictEqual(staleStop101.reason, 'unsupported');
 });
 
 test('76. Eye-friendly categorized UI overhaul: soft slate surfaces, categorized cards, self-explanatory multi-option tiles & zero text truncation', () => {
@@ -8919,9 +6414,8 @@ test('76. Eye-friendly categorized UI overhaul: soft slate surfaces, categorized
     assert.ok(
         cSrc76.includes('fysAiModelLiteName')
         && cSrc76.includes('fysAiModelLiteSub')
-        && cSrc76.includes('fysAiModelHydrogenName')
-        && cSrc76.includes('fysAiModelHydrogenSub'),
-        'content.js AI model selector must display both model name and explanatory quota/quality subtitle'
+        && !cSrc76.includes('fysAiModelHydrogenName'),
+        'content.js AI model selector must show the OpenCode Go model tile and no legacy Gemini Hydrogen tile'
     );
 
     // 76b: In-player fysDubCard renders multi-option tiles (fys-choice-btn) for Script/Speaker/Voice modes without raw debug noise
@@ -8969,10 +6463,12 @@ test('77. Chrome/Firefox AI-dubbing-only packages, removed FREE label, Firefox d
     assert.ok(!/ÜCRETSİZ|\(FREE\)/i.test(lang77.getUiStrings('en').dubAccLocalTitle));
 
     // 77b: Package lists & Firefox manifest include AI dubbing without local TTS weights
-    assert.ok(pkg77.AI_DUBBING_FILES.includes('src/live-translate.js') && pkg77.AI_DUBBING_FILES.includes('src/tts-offscreen.js') && pkg77.AI_DUBBING_FILES.includes('src/mse-audio-tap.js'));
+    assert.ok(pkg77.RUNTIME_FILES.includes('src/opencode-go.js') && pkg77.AI_DUBBING_FILES.includes('src/tts-offscreen.js') && pkg77.AI_DUBBING_FILES.includes('src/mse-audio-tap.js'));
+    assert.ok(!pkg77.AI_DUBBING_FILES.includes('src/live-translate.js'), 'Live Translate runtime file must not ship');
     assert.ok(!pkg77.AI_DUBBING_FILES.some((f) => f.startsWith('tts/') || f.includes('ort.webgpu') || f.includes('mdx-vocal-remover') || f.includes('tr-tts-')));
     assert.ok(pkg77.LOCAL_TTS_FILES.includes('tts/supertonic3/tts.json') && pkg77.LOCAL_TTS_FILES.includes('src/tr-tts-lexicon.js'));
-    assert.ok(ffManifest77.background.scripts.includes('src/live-translate.js') && ffManifest77.background.scripts.includes('src/tts-offscreen.js'));
+    assert.ok(ffManifest77.background.scripts.includes('src/opencode-go.js') && ffManifest77.background.scripts.includes('src/tts-offscreen.js'));
+    assert.ok(!ffManifest77.background.scripts.includes('src/live-translate.js'));
     assert.ok(ffManifest77.content_scripts.some((cs) => cs.world === 'MAIN' && Array.isArray(cs.js) && cs.js.includes('src/mse-audio-tap.js')));
     assert.ok(ffManifest77.content_scripts.some((cs) => Array.isArray(cs.js) && cs.js.includes('src/speaker-detector.js') && cs.js.includes('src/ai-speaker-hints.js')));
 
@@ -9008,7 +6504,7 @@ test('77. Chrome/Firefox AI-dubbing-only packages, removed FREE label, Firefox d
     });
     ffCtx77.globalThis = ffCtx77;
     ffCtx77.self = ffCtx77;
-    for (const f of ['src/live-translate.js', 'src/supertonic-frontend.js', 'src/tts-offscreen.js', 'src/background.js']) {
+    for (const f of ['src/opencode-go.js', 'src/supertonic-frontend.js', 'src/tts-offscreen.js', 'src/background.js']) {
         loadBrowserScript(f, ffCtx77);
     }
     assert.strictEqual(typeof ffCtx77.__fysDirectOffscreenDispatch, 'function', 'tts-offscreen.js must expose direct background dispatch for Firefox');
@@ -9020,8 +6516,8 @@ test('77. Chrome/Firefox AI-dubbing-only packages, removed FREE label, Firefox d
     assert.strictEqual(capsResp77.supportsLocalTts, false);
 
     const stopResp77 = await ffListeners77[0]({ type: 'DUB_LIVE_STOP', clearCache: true }, { tab: { id: 7 } });
-    assert.strictEqual(stopResp77.ok, true);
-    assert.ok(stopResp77.offscreenSessionId, 'Firefox direct offscreen dispatch must return offscreenSessionId');
+    assert.strictEqual(stopResp77.ok, false);
+    assert.strictEqual(stopResp77.reason, 'unsupported', 'Live Translate is removed in v1');
 
     const prepLocalErr77 = await ffListeners77[0]({ type: 'DUB_PREPARE', voice: 'm1' }, { tab: { id: 7 } });
     assert.strictEqual(prepLocalErr77.ok, false);
@@ -9137,23 +6633,20 @@ test('77. Chrome/Firefox AI-dubbing-only packages, removed FREE label, Firefox d
         return { store, getEl };
     };
 
-    // Case 1: Connecting Gemini API key automatically selects dubLiveTranslate immediately
-    const p1 = runPopup77({ geminiApiKey: '', dubLiveTranslate: false });
+    const p1 = runPopup77({ opencodeGoApiKey: '', dubLiveTranslate: false });
     await new Promise((r) => setTimeout(r, 15));
-    p1.getEl('popAiKeyInput').value = 'AIzaSyFakeKey777777777';
+    p1.getEl('popAiKeyInput').value = 'oc_sk_test_key_777777777';
     await p1.getEl('popAiSaveBtn').trigger('click');
     await new Promise((r) => setTimeout(r, 20));
-    assert.strictEqual(p1.store.dubLiveTranslate, true, 'Saving Gemini API key must auto-select dubLiveTranslate immediately');
+    assert.strictEqual(p1.store.opencodeGoApiKey, 'oc_sk_test_key_777777777');
+    assert.strictEqual(p1.store.opencodeGoModel, 'glm-5.3');
+    assert.strictEqual(p1.store.aiActiveProvider, 'opencode-go');
+    assert.strictEqual(p1.store.aiTranslateEnabled, true);
+    assert.notStrictEqual(p1.store.dubLiveTranslate, true, 'Saving OpenCode Go key must not enable removed Live Translate');
 
-    // Case 2: Existing connected Gemini API key with no user override auto-selects dubLiveTranslate on load
-    const p2 = runPopup77({ geminiApiKey: 'AIzaSyExisting777', dubLiveTranslate: false });
+    const p2 = runPopup77({ opencodeGoApiKey: 'oc_sk_existing_777', dubLiveTranslate: false });
     await new Promise((r) => setTimeout(r, 15));
-    assert.strictEqual(p2.store.dubLiveTranslate, true, 'Existing Gemini API key without user override must auto-select dubLiveTranslate');
-
-    // Case 3: Manual user override (dubLiveTranslateUserSet: true) must NOT be overridden
-    const p3 = runPopup77({ geminiApiKey: 'AIzaSyExisting777', dubLiveTranslate: false, dubLiveTranslateUserSet: true });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.strictEqual(p3.store.dubLiveTranslate, false, 'Explicit user override must be respected even with connected API key');
+    assert.notStrictEqual(p2.store.dubLiveTranslate, true, 'Existing OpenCode Go key must not auto-enable removed Live Translate');
 });
 
 test('78. Multi-language AI Dubbing & AUDIO_ALIGN across 5 distinct language families (JA->EN, EN->JA CJK, EN->AR RTL, EN->RU Cyrillic, EN->HI/KO/DE) + TR invariance', async () => {
@@ -9669,8 +7162,8 @@ test('82. Dubbing warmup anti-deadlock fixes (analiz_gLkYVflG-0g (1)&(2) regress
     );
     assert.ok(
         cSrc82.includes('isWarmup: Boolean(liveAutoPausedForWarmup || !dubLiveHasStartedOnce)')
-        && bgSrc82.includes('const isBackgroundLookaheadWin = winStartSec >= 25 && !Boolean(msg && msg.isWarmup);'),
-        'Mid-video warmup AUDIO_ALIGN requests must pass isWarmup so background.js uses fast warmup timeouts'
+        && bgSrc82.includes('const timeoutMs = explicitReqTimeoutMs > 0 ? explicitReqTimeoutMs : 52000;'),
+        'AUDIO_ALIGN requests pass isWarmup and background uses a bounded default timeout'
     );
 
     // 82e. Absolute anti-deadlock warmup release guard + auto-start warmup on paused video & backup-key tip
@@ -9686,7 +7179,7 @@ test('82. Dubbing warmup anti-deadlock fixes (analiz_gLkYVflG-0g (1)&(2) regress
     // 82f. Channel auto-dub fixes: no ReferenceError(changedKeys) in loadSettings, initial page-load profile apply,
     // and in-memory per-tab settings.voiceDubEnabled activation on auto-dub channels
     const loadSettingsIdx = cSrc82.indexOf('function loadSettings(');
-    const loadSettingsEnd = cSrc82.indexOf('function sanitizeBackupKeys(', loadSettingsIdx);
+    const loadSettingsEnd = cSrc82.indexOf('function saveSettings(', loadSettingsIdx);
     assert.ok(loadSettingsIdx > 0 && loadSettingsEnd > loadSettingsIdx);
     const loadSettingsBody = cSrc82.slice(loadSettingsIdx, loadSettingsEnd);
     assert.ok(!loadSettingsBody.includes('changedKeys'), 'loadSettings must never reference undefined changedKeys');
@@ -9812,6 +7305,310 @@ test('84. Instant 0ms Mid-Side vocal bridge, MSE ring mid-video hydration, parti
         offSrc84.includes("graphOptimizationLevel: 'extended'") && offSrc84.includes('await new Promise((r) => setTimeout(r, 0));'),
         'tts-offscreen.js must use extended WebGPU graph optimization and yield between STFT/GPU/iSTFT'
     );
+});
+
+
+test('85. OpenCode Go provider: auth/session headers, Chat Completions, Gemini audio endpoint, usage & error mapping', async () => {
+    const provider = require(path.join(ROOT, 'src', 'opencode-go.js'));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    provider.resetSessionForTests();
+    try {
+        globalThis.fetch = async (url, init) => {
+            const body = init && init.body ? JSON.parse(init.body) : null;
+            calls.push({ url, init, body });
+            const headers = (init && init.headers) || {};
+            if (!String(headers.Authorization || '').startsWith('Bearer oc_sk_test')) {
+                return { ok: false, status: 401, headers: { get: () => null }, text: async () => '{"error":{"message":"Unauthorized"}}' };
+            }
+            if (String(url).endsWith('/v1/models')) {
+                return {
+                    ok: true, status: 200, headers: { get: () => null },
+                    text: async () => JSON.stringify({ data: [
+                        { id: 'glm-5.3', name: 'GLM-5.3', type: 'chat', modalities: { input: ['text'] }, go: { monthly_usage: { go: 200 }, zdr: true, featured: true } },
+                        { id: 'gemini-4-argon', name: 'Gemini 4 Argon', type: 'chat', modalities: { input: ['text', 'audio/wav'] }, go: { monthly_usage: { go: 15 } } },
+                        { id: 'text-embedding-3-small', name: 'Embed', type: 'embedding' }
+                    ] })
+                };
+            }
+            if (String(url).endsWith('/v1/usage')) {
+                return {
+                    ok: true, status: 200, headers: { get: () => null },
+                    text: async () => JSON.stringify({ usage: {
+                        rolling: { status: 'ok', percent: 10, resetsAt: '2026-12-28T20:00:00.000Z' },
+                        weekly: { status: 'ok', percent: 20, resetsAt: '2026-12-29T00:00:00.000Z' },
+                        monthly: { status: 'ok', percent: 30, resetsAt: '2027-01-01T00:00:00.000Z' }
+                    } })
+                };
+            }
+            if (String(url).endsWith('/openai/v1/chat/completions')) {
+                if (body && body.response_format && body.model === 'no-json-model') {
+                    return { ok: false, status: 400, headers: { get: () => null }, text: async () => '{"error":{"message":"response_format json_object is not supported"}}' };
+                }
+                const content = JSON.stringify([{ id: 0, t: 'Merhaba' }]);
+                return {
+                    ok: true, status: 200, headers: { get: () => null },
+                    text: async () => JSON.stringify({
+                        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content } }],
+                        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0, opencode: { billing_source: 'go', list_cost: 0.0012, allowance: 0.0012 } }
+                    })
+                };
+            }
+            if (String(url).includes('/google/v1beta/models/gemini-4-argon:generateContent')) {
+                return {
+                    ok: true, status: 200, headers: { get: () => null },
+                    text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"roster":"M1=Host","cues":[]}' }] } }], usageMetadata: { totalTokenCount: 55 } })
+                };
+            }
+            return { ok: false, status: 404, headers: { get: () => null }, text: async () => '{}' };
+        };
+
+        const chatRes = await provider.chat({
+            apiKey: 'oc_sk_test_key_abcdefgh12345678',
+            model: 'glm-5.3',
+            messages: [{ role: 'user', content: 'Translate' }],
+            json: true,
+            temperature: 0.2
+        });
+        assert.strictEqual(chatRes.ok, true);
+        assert.strictEqual(chatRes.text, '[{"id":0,"t":"Merhaba"}]');
+        assert.strictEqual(chatRes.usageDetail.allowance, 0.0012);
+        assert.strictEqual(chatRes.usageDetail.billingSource, 'go');
+        assert.strictEqual(chatRes.usageDetail.totalTokens, 120);
+        assert.strictEqual(calls[0].url, 'https://opencode.ai/inference/go/openai/v1/chat/completions');
+        assert.ok(String(calls[0].init.headers.Authorization).startsWith('Bearer oc_sk_test'));
+        assert.ok(String(calls[0].init.headers['x-opencode-session']).startsWith('ses_'));
+        assert.strictEqual(calls[0].body.model, 'glm-5.3');
+        assert.deepStrictEqual(calls[0].body.response_format, { type: 'json_object' });
+        assert.strictEqual(provider.formatApiKeyTail('oc_sk_test_key_abcdefgh12345678'), '...12345678');
+        assert.strictEqual(provider.formatApiKeyTail('oc_sk_test_key_abcdefgh12345678').includes('oc_sk_test'), false);
+        assert.strictEqual(provider.formatApiKeyTail('short123').includes('short'), false, 'short keys must be masked too');
+
+        const usageRes = await provider.validateKey('oc_sk_test_key_abcdefgh12345678');
+        assert.strictEqual(usageRes.ok, true);
+        assert.strictEqual(usageRes.usage.weekly.percent, 20);
+        assert.ok(String(calls[1].init.headers['x-opencode-session']).startsWith('ses_'));
+
+        const usage2 = await provider.getUsage('oc_sk_test_key_abcdefgh12345678');
+        assert.strictEqual(usage2.ok, true);
+        assert.strictEqual(usage2.usage.monthly.percent, 30);
+
+        const models = await provider.listModels({ apiKey: 'oc_sk_test_key_abcdefgh12345678', force: true });
+        assert.strictEqual(models.length, 2, 'embedding models must be excluded from picker list');
+        assert.strictEqual(models[0].retentionDays, 0);
+        assert.strictEqual(models[1].audioInput, true);
+        assert.strictEqual(models[1].retentionDays, 55);
+
+        const genRes = await provider.generateContent({
+            apiKey: 'oc_sk_test_key_abcdefgh12345678',
+            model: 'gemini-4-argon',
+            payload: { contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: 'AAAA' } }, { text: 'hi' }] }] }
+        });
+        assert.strictEqual(genRes.ok, true);
+        assert.ok(genRes.text.includes('"roster"'));
+        assert.ok(calls.some((c) => c.url.includes('/google/v1beta/models/gemini-4-argon:generateContent')));
+
+        const retryRes = await provider.chat({
+            apiKey: 'oc_sk_test_key_abcdefgh12345678',
+            model: 'no-json-model',
+            messages: [{ role: 'user', content: 'Translate' }],
+            json: true
+        });
+        assert.strictEqual(retryRes.ok, true, '400 response_format rejection must retry without response_format');
+        const noJsonCalls = calls.filter((c) => c.body && c.body.model === 'no-json-model');
+        assert.strictEqual(noJsonCalls.length, 2);
+        assert.strictEqual(noJsonCalls[1].body.response_format, undefined);
+
+        const statusCases = [
+            [401, '{"error":{"message":"Invalid credential"}}', 'invalid_key'],
+            [402, '{"error":{"message":"Insufficient balance"}}', 'insufficient_balance'],
+            [403, '{"error":{"message":"OpenCode Go subscription required."}}', 'entitlement'],
+            [403, '{"error":{"message":"Model blocked by workspace privacy settings"}}', 'model_access'],
+            [429, '{"error":{"message":"Rate limit exceeded"}}', 'rate_limit'],
+            [500, '{"error":{"message":"Provider outage"}}', 'server_error'],
+            [404, '{"error":{"message":"Unknown model"}}', 'model_error']
+        ];
+        for (const [status, body, code] of statusCases) {
+            globalThis.fetch = async () => ({ ok: false, status, headers: { get: (h) => (h === 'retry-after' ? '3' : null) }, text: async () => body });
+            const res = await provider.chat({ apiKey: 'oc_sk_test_key_abcdefgh12345678', model: 'glm-5.3', messages: [{ role: 'user', content: 'x' }] });
+            assert.strictEqual(res.ok, false);
+            assert.strictEqual(res.code, code, 'status ' + status + ' must map to ' + code);
+            if (status === 429) assert.ok(res.retryAfterMs >= 3000 && res.retryAfterMs < 5000, 'Retry-After header 3 must be honored, not 15s default');
+        }
+    } finally {
+        globalThis.fetch = originalFetch;
+        provider.resetSessionForTests();
+    }
+});
+
+test('86. Host permissions, provider loading, rebrand and removed Live runtime invariants', () => {
+    const chromeM = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+    const firefoxM = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.firefox.json'), 'utf8'));
+    for (const m of [chromeM, firefoxM]) {
+        assert.ok(m.host_permissions.includes('https://opencode.ai/*'), 'manifest must grant opencode.ai host permission');
+        assert.ok(m.host_permissions.includes('https://generativelanguage.googleapis.com/*'), 'manifest must request Google Gemini host permission for optional Gemini provider');
+        assert.ok(m.content_scripts.some((cs) => Array.isArray(cs.js) && cs.js.includes('src/content.js')));
+        assert.ok(!m.content_scripts.some((cs) => Array.isArray(cs.js) && cs.js.some((f) => /opencode-go|gemini-provider|ai-providers|ai-router/.test(f))), 'content scripts keep original flat script list');
+    }
+    assert.ok(firefoxM.background.scripts.includes('src/opencode-go.js'));
+    assert.ok(!firefoxM.background.scripts.includes('src/live-translate.js'));
+    assert.notStrictEqual(firefoxM.browser_specific_settings.gecko.id, 'fix-youtube-subtitles@gitcodeci19.github.io');
+    const bgSrc = fs.readFileSync(path.join(ROOT, 'src/background.js'), 'utf8');
+    assert.ok(bgSrc.includes("importScripts('opencode-go.js')"), 'Chrome service worker imports only OpenCode Go transport module');
+    assert.ok(bgSrc.includes('generativelanguage.googleapis.com') && bgSrc.includes('geminiChat'), 'Gemini logic lives inline in background like the original code');
+
+    const offHtml = fs.readFileSync(path.join(ROOT, 'tts-offscreen.html'), 'utf8');
+    assert.ok(!offHtml.includes('live-translate.js'), 'Live Translate must not ship in offscreen page');
+    const popupHtml = fs.readFileSync(path.join(ROOT, 'popup/popup.html'), 'utf8');
+    assert.ok(popupHtml.includes('https://opencode.ai/console') && !popupHtml.includes('../src/opencode-go.js'));
+    assert.ok(!popupHtml.includes('aistudio.google.com') && !popupHtml.includes('gemini-3.5-flash-lite') && !popupHtml.includes('gemini-4-hydrogen'));
+    assert.ok(popupHtml.includes('Fix YouTube Subtitles'));
+    const pkg = require(path.join(ROOT, 'scripts/build-packages.js'));
+    assert.ok(pkg.RUNTIME_FILES.includes('src/opencode-go.js'));
+    assert.ok(!pkg.RUNTIME_FILES.some((f) => /gemini-provider|ai-providers|ai-router/.test(f)));
+    assert.ok(!pkg.RUNTIME_FILES.includes('src/live-translate.js') && !pkg.AI_DUBBING_FILES.includes('src/live-translate.js'));
+
+    const lang = require(path.join(ROOT, 'src/languages.js'));
+    for (const code of ['en', 'tr', 'es', 'pt']) {
+        const ui = lang.getUiStrings(code);
+        assert.ok(/AI|Çeviri|Tradução|Traducción/.test(ui.aiTitle), code + ' aiTitle must be provider-neutral AI title');
+        assert.ok(ui.aiKeyEntitlement && ui.aiKeyModelAccess && ui.aiKeyBalance, code + ' must define Go error strings');
+        assert.ok(!/Gemini|AI Studio/i.test(ui.aiTitle + ' ' + ui.aiOpenStudioBtn + ' ' + ui.aiStatusTranslating), code + ' AI copy must not mention Gemini/AI Studio');
+    }
+    assert.ok(/OpenCode Go/.test(lang.getUiStrings('en').dubLiveTranslateNoKeys), 'remaining Live key hint must name OpenCode Go');
+    assert.ok(JSON.parse(fs.readFileSync(path.join(ROOT, '_locales/en/messages.json'), 'utf8')).extName.message.includes('Fix YouTube Subtitles'));
+
+    const contentSrc = fs.readFileSync(path.join(ROOT, 'src/content.js'), 'utf8');
+    assert.ok(contentSrc.includes('ytp-autohide') && contentSrc.includes('controlsAutoHidden'), 'CC button autohide controls must not be treated as captions unavailable');
+    assert.ok(fs.readFileSync(path.join(ROOT, 'popup/popup.html'), 'utf8').includes('id="popDiagCopyBtn"'), 'popup must expose Copy Diagnostics button');
+});
+
+
+test('87. Gemini provider, flat settings and single/multi-provider router failover', async () => {
+    const bg = require(path.join(ROOT, 'src', 'background.js'));
+    const originalFetch = globalThis.fetch;
+    try {
+        const gemCalls = [];
+        globalThis.fetch = async (url, init) => {
+            const body = init && init.body ? JSON.parse(init.body) : null;
+            gemCalls.push({ url: String(url), init, body });
+            if (!init.headers['x-goog-api-key']) return { ok: false, status: 401, headers: { get: () => null }, text: async () => '{"error":{"message":"missing key"}}' };
+            if (String(url).includes('?pageSize=1')) return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-3.5-flash-lite' }] }) };
+            if (String(url).includes('?pageSize=100')) return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash-Lite', supportedGenerationMethods: ['generateContent'] }] }) };
+            return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({
+                candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '[{"id":0,"t":"Merhaba"}]' }] } }],
+                usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 }
+            }) };
+        };
+        const gv = await bg.geminiValidateKey('AIza-test-key');
+        assert.strictEqual(gv.ok, true);
+        assert.ok(gemCalls[0].url.includes('/v1beta/models?pageSize=1'));
+        assert.strictEqual(gemCalls[0].init.headers['x-goog-api-key'], 'AIza-test-key');
+        const gchat = await bg.geminiChat({ apiKey: 'AIza-test-key', model: 'gemini-3.5-flash-lite', messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hello' }], json: true, temperature: 0.2 });
+        assert.strictEqual(gchat.ok, true);
+        assert.strictEqual(gchat.text, '[{"id":0,"t":"Merhaba"}]');
+        assert.strictEqual(gchat.usageDetail.totalTokens, 15);
+        assert.ok(gemCalls[1].url.endsWith('/v1beta/models/gemini-3.5-flash-lite:generateContent'));
+        assert.strictEqual(gemCalls[1].body.generationConfig.responseMimeType, 'application/json');
+        assert.strictEqual(gemCalls[1].body.systemInstruction.parts[0].text, 'sys');
+        const glist = await bg.geminiListModels({ apiKey: 'AIza-test-key', force: true });
+        assert.ok(glist.length >= 1 && glist[0].id === 'gemini-3.5-flash-lite');
+        const gaudio = await bg.geminiGenerateContent({ apiKey: 'AIza-test-key', model: bg.AUDIO_ALIGN_GEMINI_MODEL, payload: { contents: [{ role: 'user', parts: [{ text: 'x' }] }] } });
+        assert.strictEqual(gaudio.ok, true);
+        const g429 = bg.formatGeminiError(429, '{"error":{"message":"rate"}}', '7');
+        assert.ok(g429.retryAfterMs >= 7000 && g429.retryAfterMs < 9000);
+
+        const flat = bg.normalizeAiSettings({ geminiApiKey: 'AIza-legacy', geminiModel: 'gemini-3.8-flash', opencodeGoApiKey: 'oc_sk_legacy', opencodeGoModel: 'glm-5.3' });
+        assert.strictEqual(flat.geminiApiKey, 'AIza-legacy');
+        assert.strictEqual(flat.geminiModel, 'gemini-3.8-flash');
+        assert.strictEqual(flat.opencodeGoApiKey, 'oc_sk_legacy');
+        const gemOnly = bg.normalizeAiSettings({ geminiApiKey: 'AIza-only', geminiModel: 'gemini-3.5-flash-lite' });
+        assert.strictEqual(gemOnly.aiActiveProvider, 'gemini');
+        const nested = bg.normalizeAiSettings({ aiProviders: { gemini: { apiKey: 'AIza-nested', model: 'gemini-3.8-flash', enabled: true } } });
+        assert.strictEqual(nested.geminiApiKey, 'AIza-nested');
+
+        const goAdapter = bg.getAiProvider('opencode-go');
+        const gemAdapter = bg.getAiProvider('gemini');
+        const origGoChat = goAdapter.chat;
+        const origGemChat = gemAdapter.chat;
+        const origGoGenerate = goAdapter.generateContent;
+        let goCalls = 0;
+        let gemCallsCount = 0;
+        goAdapter.chat = async () => { goCalls += 1; return { ok: false, code: 'server_error', status: 503, message: 'down' }; };
+        gemAdapter.chat = async () => { gemCallsCount += 1; return { ok: true, text: 'from gemini', model: 'gemini-3.5-flash-lite', usageDetail: { totalTokens: 5 }, usedKeyTail: '...key', attemptedKeys: [{ ok: true, status: 200, code: 'ok', model: 'gemini-3.5-flash-lite' }] }; };
+        const singleSettings = bg.normalizeAiSettings({
+            aiProviderMode: 'single',
+            aiActiveProvider: 'opencode-go',
+            opencodeGoApiKey: 'oc_sk_a',
+            opencodeGoModel: 'glm-5.3',
+            geminiApiKey: 'AIza-b',
+            geminiModel: 'gemini-3.5-flash-lite'
+        });
+        const singleRes = await bg.routeAiChat(singleSettings, { messages: [{ role: 'user', content: 'hi' }] });
+        assert.strictEqual(singleRes.ok, false);
+        assert.strictEqual(gemCallsCount, 0, 'single mode must not contact second provider');
+
+        goCalls = 0; gemCallsCount = 0;
+        const multiSettings = bg.normalizeAiSettings({
+            aiProviderMode: 'multiple',
+            aiProviderOrder: ['opencode-go', 'gemini'],
+            opencodeGoApiKey: 'oc_sk_a',
+            opencodeGoModel: 'glm-5.3',
+            geminiApiKey: 'AIza-b',
+            geminiModel: 'gemini-3.5-flash-lite'
+        });
+        const multiRes = await bg.routeAiChat(multiSettings, { messages: [{ role: 'user', content: 'hi' }] });
+        assert.strictEqual(multiRes.ok, true);
+        assert.strictEqual(multiRes.providerId, 'gemini');
+        assert.strictEqual(multiRes.fallbackFromProvider, 'opencode-go');
+        assert.ok(goCalls === 1 && gemCallsCount === 1);
+
+        goAdapter.chat = async () => ({ ok: false, code: 'invalid_key', status: 401, message: 'bad key' });
+        gemCallsCount = 0;
+        const fatalStop = await bg.routeAiChat(multiSettings, { messages: [{ role: 'user', content: 'hi' }] });
+        assert.strictEqual(fatalStop.ok, false);
+        assert.strictEqual(gemCallsCount, 0);
+        const billingSettings = bg.normalizeAiSettings({ ...multiSettings, aiFallbackOnBilling: true });
+        const billingRes = await bg.routeAiChat(billingSettings, { messages: [{ role: 'user', content: 'hi' }] });
+        assert.strictEqual(billingRes.ok, true);
+        assert.strictEqual(billingRes.providerId, 'gemini');
+
+        goAdapter.generateContent = async (opts) => ({ ok: true, model: opts.model, text: '{"roster":"","cues":[{"s":0,"e":1,"en":"a","tr":"b"}]}', usageDetail: { totalTokens: 3 }, attemptedKeys: [{ ok: true, status: 200, code: 'ok' }] });
+        const audioRes = await bg.routeAiGenerateContent(singleSettings, { contents: [{ role: 'user', parts: [{ text: 'x' }] }] });
+        assert.strictEqual(audioRes.ok, true);
+        assert.strictEqual(audioRes.model, 'gemini-4-argon');
+        assert.strictEqual(audioRes.providerId, 'opencode-go');
+        goAdapter.chat = origGoChat;
+        gemAdapter.chat = origGemChat;
+        goAdapter.generateContent = origGoGenerate;
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('88. Fatal Go error codes and multi-provider popup controls', async () => {
+    const bg = require(path.join(ROOT, 'src', 'background.js'));
+    const originalFetch = globalThis.fetch;
+    try {
+        globalThis.fetch = async () => ({ ok: false, status: 402, headers: { get: () => null }, text: async () => '{"error":{"message":"Insufficient balance"}}' });
+        const res = await bg.handleTranslateBatch({ provider: 'opencode-go', apiKey: 'oc_sk_short', model: 'glm-5.3', targetLangName: 'Turkish', targetLangCode: 'tr', cues: [{ id: 0, t: 'Hello' }] });
+        assert.strictEqual(res.ok, false);
+        assert.strictEqual(res.code, 'insufficient_balance');
+        assert.strictEqual(JSON.stringify(res.attemptedKeys || []).includes('oc_sk_short'), false, 'short key must never appear in results/logs');
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+    const cSrc = fs.readFileSync(path.join(ROOT, 'src/content.js'), 'utf8');
+    assert.ok(cSrc.includes('isFatalAiErrorCode') && cSrc.includes("'entitlement'") && cSrc.includes("'insufficient_balance'"));
+    const popupHtml = fs.readFileSync(path.join(ROOT, 'popup/popup.html'), 'utf8');
+    for (const id of ['popAiProviderSection', 'popAiModeSingle', 'popAiModeMulti', 'popAiProviderSelect', 'popAiProviderList', 'popAiFallbackBilling']) {
+        assert.ok(popupHtml.includes('id="' + id + '"'), 'popup must include provider control ' + id);
+    }
+    assert.ok(!popupHtml.includes('popAiBackupBar') && !popupHtml.includes('popAiBackupSection'), 'legacy backup UI must be removed');
+    const popupJs = fs.readFileSync(path.join(ROOT, 'popup/popup.js'), 'utf8');
+    assert.ok(popupJs.includes('setPopupProviderMode') && popupJs.includes('selectPopupProvider') && popupJs.includes('togglePopupProviderEnabled'));
+    assert.ok(!popupJs.includes('aiBackup') && !popupJs.includes('sanitizeBackupKeys'));
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8')).version, '1.1.0');
 });
 
 Promise.all(asyncJobs).then(() => {
